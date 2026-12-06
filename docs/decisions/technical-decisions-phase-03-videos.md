@@ -3,7 +3,7 @@ scope_type: phase
 related_phases: [3]
 status: pending
 date: 2026-12-06
-scope_description: "Backend foundation for video upload and processing: queue technology, 10GB upload strategy, upload-completion handoff, video worker topology and FFmpeg access, metadata/thumbnail extraction, streaming and download delivery, unique public URL identifier, video status lifecycle and failure semantics, and object storage organization/client."
+scope_description: "Backend foundation for video upload and processing: queue technology, 10GB upload strategy, upload-completion handoff, video worker topology and FFmpeg access, metadata/thumbnail extraction, streaming and download delivery, unique public URL identifier, video status lifecycle and failure semantics, object storage organization/client, and the authorization model for video endpoints."
 ---
 
 # Technical Decisions — Phase 03: Upload e Processamento de Vídeos
@@ -11,30 +11,35 @@ scope_description: "Backend foundation for video upload and processing: queue te
 _Subprojects in scope:_
 
 - `nestjs-project/` — backend that delivers the whole phase: `videos/` module, `videos` table linked to the channel, object storage service, queue producer, the FFmpeg video worker, and the new Compose services (object storage, queue, worker).
-- `next-frontend/` — out of scope by the phase contract: the video interface is explicitly deferred (`docs/desafio.txt`: "Há um frontend no repositório, mas a interface de vídeo não faz parte do escopo desta fase"). No open decision in this document. TD-02 is marked `Cross-layer` because the upload handshake is a client↔server contract that a later phase's frontend must implement, not because frontend code ships here.
+- `next-frontend/` — out of scope by the phase contract: the video interface is explicitly deferred (`docs/desafio.txt`: "Há um frontend no repositório, mas a interface de vídeo não faz parte do escopo desta fase"). No open decision in this document, and no frontend code ships in this phase. **Mapped for a later frontend phase (not built here):** the client side of the TD-02 upload handshake — split the file into parts, `PUT` each part to its presigned URL, keep the `{partNumber, etag}` pairs, call `complete`, and resume by re-sending only missing parts — plus bucket CORS exposing the `ETag` response header so a browser can read part etags. None of this affects the backend deliverables of this phase.
 
 ---
 
 ## Constraints (not open decisions)
 
-These are fixed inputs to the research, recorded so the planning stage can trace them. They are **not** TDs and carry no pending decision.
+These are fixed inputs given by the project's own documents, recorded so a reader can trace them. They are **not** TDs and carry no pending decision. Note for the pipeline: this section is not carried into `context.md` (the planning stages read each TD's Recommendation, not this section), so every constraint below that shapes a decision is also cited inside the Recommendation of the TD it constrains.
 
 1. **Object storage is given, not chosen.** `docs/project-plan.md` and `docs/diagrams/software-arch.mermaid` already name `S3 or MinIO`. MinIO runs locally in Docker; S3 is the production swap. What is open is *how* to use it — TD-11, TD-12, TD-13.
 2. **Streaming reads directly from storage.** The C4 container diagram declares `Rel(frontend, storage, "Streams", "HTTPS")`. The API is not in the byte path for playback. This constrains TD-07.
-3. **Authorization model (decided by the project owner, YouTube model).** Watching is anonymous; producing and downloading require authentication.
+3. **Inherited global throttler.** `src/auth/auth.module.ts:29` registers `ThrottlerModule.forRoot([{ ttl: 60000, limit: 10 }])` with `ThrottlerGuard` as a global `APP_GUARD`. Every new endpoint inherits 10 req/min. Status polling, part-URL pagination and streaming all exceed it, so per-route `@Throttle`/`@SkipThrottle()` overrides are a requirement of the phase, not an optimization.
+4. **Resumability is a requirement.** `docs/project-plan.md` §4 Pontos de Atenção: the 10GB upload must "permita retomar em caso de falha de conexão". `docs/desafio.txt` omits this, but it defers to `docs/project-plan.md` for the full definition of Phase 03 ("definição completa em docs/project-plan.md, Fase 03"). It is treated as binding and constrains TD-02 independently of file size.
+5. **Inherited decisions not reopened.** `phase-01-configuracao-base/TD-01..TD-04` (ConfigModule, Joi env validation, `registerAs` namespaces), `phase-02-auth/TD-06..TD-08` (class-validator, DomainException filter, @nestjs/throttler), `openapi-docs-nestjs/TD-01..TD-03` (Swagger plugin + exported spec).
 
-   | Endpoint | Access | Note |
-   |---|---|---|
-   | `POST /videos`, part-URL issuance, `POST .../upload/complete`, `DELETE /videos/:id` | Authenticated + channel owner | A video owned by someone else yields 404, never 403 — existence is not leaked |
-   | `GET /videos/:public_id/status` | Authenticated + owner | Polling endpoint; needs an elevated `@Throttle` |
-   | `GET /videos/:public_id` (metadata) | `@Public()` | Only `ready`; every other status yields 404 |
-   | `GET /videos/:public_id/stream` | `@Public()` | Watching is anonymous |
-   | `GET /videos/:public_id/download` | Authenticated | Short TTL + `attachment` disposition |
+---
 
-   **Property to record, not a bug:** with streaming served directly from storage, a presigned URL is a *capability URL* — whoever holds it can read, for the duration of the TTL. "Download requires login" is therefore a product gate at URL-issuance time (JWT + short TTL + `attachment`), not a cryptographic boundary over the bytes: the same content is already publicly readable via streaming. Stating this explicitly prevents a reviewer from reading it as an authorization defect.
-4. **Inherited global throttler.** `src/auth/auth.module.ts:29` registers `ThrottlerModule.forRoot([{ ttl: 60000, limit: 10 }])` with `ThrottlerGuard` as a global `APP_GUARD`. Every new endpoint inherits 10 req/min. Status polling, part-URL pagination and streaming all exceed it, so per-route `@Throttle`/`@SkipThrottle()` overrides are a requirement of the phase, not an optimization.
-5. **Resumability is a requirement.** `docs/project-plan.md` §4 Pontos de Atenção: the 10GB upload must "permita retomar em caso de falha de conexão". `docs/desafio.txt` omits this; the project plan does not. It is treated as binding and constrains TD-02 independently of file size.
-6. **Inherited decisions not reopened.** `phase-01-configuracao-base/TD-01..TD-04` (ConfigModule, Joi env validation, `registerAs` namespaces), `phase-02-auth/TD-06..TD-08` (class-validator, DomainException filter, @nestjs/throttler), `openapi-docs-nestjs/TD-01..TD-03` (Swagger plugin + exported spec).
+## Challenge Coverage Map
+
+`docs/desafio.txt` names the decision areas this research must resolve and justify. The areas are split into finer TDs so each one maps onto a concrete part of the plan (Data Model, API Contracts, Events/Messages). This table shows where each named area is answered.
+
+| Area named in `docs/desafio.txt` | Answered by |
+|---|---|
+| "A tecnologia de fila" | TD-01 (retry, DLQ and failure handling in TD-10) |
+| "A estratégia de upload de 10GB sem travar" | TD-02 (protocol), TD-03 (how the API learns the upload finished) |
+| "Como o worker roda (processo/container separado) e como ele extrai metadados e gera o thumbnail (FFmpeg/ffprobe)" | TD-04 (process, container, FFmpeg in the image), TD-05 (how the worker reads the bytes), TD-06 (how FFmpeg is invoked) |
+| "A estratégia de URL única e a de streaming" | TD-09 (unique URL), TD-07 (streaming); download, a separate capability, in TD-08 |
+| "O ciclo de status do vídeo e o que acontece em caso de falha no processamento" | TD-10 |
+| Object storage — "como usá-lo (organização de buckets/chaves, upload pré-assinado)" | TD-11 (buckets/keys), TD-12 (client and endpoints), TD-13 (abstraction and test strategy) |
+| Access rules across upload, streaming and download (needed by the plan's Authorization Matrix) | TD-14 |
 
 ---
 
@@ -71,11 +76,11 @@ These are fixed inputs to the research, recorded so the planning stage can trace
 
 ## TD-02: 10GB Upload Strategy
 
-**Scope:** Cross-layer
+**Scope:** Backend
 
 **Capability:** Upload de vídeos com suporte a arquivos de até 10GB sem impacto na performance
 
-**Context:** The phase's headline requirement, and the one with an explicit automatic-failure clause attached: passing the 10GB file through the API in a way that blocks the system fails the challenge outright. Two hard constraints bound the solution space. First, arithmetic: S3/MinIO `PutObject` has a 5 GiB per-request ceiling (the SDK surfaces `EntityTooLarge` and directs callers to the multipart API for anything larger), so a single request cannot carry 10 GiB regardless of transport. Second, Constraint 5 above: the upload must be resumable after a connection failure. The decision is cross-layer because the chosen handshake is the contract any client — including the Phase 04+ frontend — must implement.
+**Context:** The phase's headline requirement, and the one with an explicit automatic-failure clause attached: passing the 10GB file through the API in a way that blocks the system fails the challenge outright. Two hard constraints bound the solution space. First, arithmetic: S3/MinIO `PutObject` has a 5 GiB per-request ceiling (the SDK surfaces `EntityTooLarge` and directs callers to the multipart API for anything larger), so a single request cannot carry 10 GiB regardless of transport. Second, `docs/project-plan.md` §4 Pontos de Atenção: the upload must "permita retomar em caso de falha de conexão" (resumable after a connection failure). Classified `Backend`: this phase ships no frontend. The chosen handshake is nevertheless the contract a later phase's frontend will implement; that client-side work is mapped in the `_Subprojects in scope:_` note and is not built here.
 
 **Options:**
 
@@ -87,7 +92,7 @@ These are fixed inputs to the research, recorded so the planning stage can trace
 ### Option B: Single presigned `PUT`
 - `POST /videos` returns one presigned `PutObject` URL; the client uploads the whole file in one request directly to storage.
 - **Pros:** By far the simplest contract — one URL, one request, no bookkeeping. The API is still out of the byte path.
-- **Cons:** **Arithmetically impossible for the stated requirement** — `PutObject` caps at 5 GiB, half the target. Independently disqualified by Constraint 5: a single `PUT` is not resumable, so a dropped connection at 9 GiB restarts from zero.
+- **Cons:** **Arithmetically impossible for the stated requirement** — `PutObject` caps at 5 GiB, half the target. Independently disqualified by the resumability requirement of `docs/project-plan.md` §4: a single `PUT` is not resumable, so a dropped connection at 9 GiB restarts from zero.
 
 ### Option C: tus resumable protocol (`@tus/server`)
 - An open resumable-upload protocol. A tus server terminates the upload (as a sidecar container or mounted into the Nest process) and relays the assembled object into storage.
@@ -99,7 +104,7 @@ These are fixed inputs to the research, recorded so the planning stage can trace
 - **Pros:** Conventional, trivially understood, single endpoint.
 - **Cons:** **Named as automatic failure** in `docs/desafio.txt` ("Passar o arquivo de 10GB pela API de forma que trave o sistema"). Occupies an API worker and its memory/disk for the duration of a multi-hour transfer, and is not resumable. Listed only to document that it was considered and rejected on the record.
 
-**Recommendation:** **Option A (presigned multipart)** — it is the only option that is simultaneously within the 5 GiB-per-request limit, resumable per Constraint 5, and structurally outside the API's byte path. Its cost is real bookkeeping complexity, which is why TD-03 (completion signal) and TD-10 (orphan cleanup) exist as separate decisions rather than being folded in. Option B is eliminated by arithmetic, not preference; Option D by the challenge contract.
+**Recommendation:** **Option A (presigned multipart)** — it is the only option that is simultaneously within the 5 GiB-per-request limit, resumable as `docs/project-plan.md` §4 requires ("permita retomar em caso de falha de conexão"), and structurally outside the API's byte path. Resumability is binding, not optional: the client re-sends only missing parts, and because a slow 10 GiB transfer can outlive a signature window, an endpoint that re-issues presigned URLs for the remaining parts (paginated) is a requirement of the phase. Its cost is real bookkeeping complexity, which is why TD-03 (completion signal) and TD-10 (orphan cleanup) exist as separate decisions rather than being folded in. Option B is eliminated by arithmetic, not preference; Option D by the challenge contract.
 
 **Decision:** _[pending]_
 
@@ -235,14 +240,14 @@ These are fixed inputs to the research, recorded so the planning stage can trace
 
 **Capability:** Reprodução via streaming (sem necessidade de download completo)
 
-**Context:** Playback must start without downloading the whole file, and watching is anonymous (Constraint 3). Constraint 2 is the binding input: the C4 diagram declares `Rel(frontend, storage, "Streams", "HTTPS")`, placing the API outside the playback byte path. There is a documentation tension worth recording: `docs/desafio.txt` illustrates the requirement as "ex.: requisições com range / 206 Partial Content", and a reviewer reading that literally might expect the `206` to originate from the API rather than from storage.
+**Context:** Playback must start without downloading the whole file. Who may watch is decided in TD-14; under its recommended option, watching is anonymous. Constraint 2 is the binding input: the C4 diagram declares `Rel(frontend, storage, "Streams", "HTTPS")`, placing the API outside the playback byte path. There is a documentation tension worth recording: `docs/desafio.txt` illustrates the requirement as "ex.: requisições com range / 206 Partial Content", and a reviewer reading that literally might expect the `206` to originate from the API rather than from storage.
 
 **Options:**
 
 ### Option A: Redirect to a presigned GET; storage answers Range requests
 - `GET /videos/:public_id/stream` returns `302` to a short-lived presigned URL. The player issues Range requests against storage, which responds `206 Partial Content` with `Content-Range`.
 - **Pros:** Matches the C4 relation exactly. 10 GiB of playback traffic never touches the API, so streaming cannot exhaust API workers. `206`/Range semantics come from the storage implementation rather than hand-written code. Provable in e2e by following the redirect from inside the container and asserting the `206` plus `Content-Range`.
-- **Cons:** The `206` comes from storage, not the API — satisfying the requirement's substance while differing from the enunciado's illustrative wording. The presigned URL is a capability URL for its TTL (see Constraint 3).
+- **Cons:** The `206` comes from storage, not the API — satisfying the requirement's substance while differing from the enunciado's illustrative wording. The presigned URL is a capability URL for its TTL (see TD-14).
 
 ### Option B: Range proxy in the API
 - The API parses the `Range` header, fetches the matching byte range from storage, and returns `206` itself.
@@ -266,14 +271,14 @@ These are fixed inputs to the research, recorded so the planning stage can trace
 
 **Capability:** Download do vídeo pelo usuário
 
-**Context:** Download is its own capability and its own acceptance item, and unlike streaming it requires authentication (Constraint 3). The mechanism must also force a file-save rather than inline playback, and the same reasoning that keeps 10 GiB uploads out of the API applies to 10 GiB downloads.
+**Context:** Download is its own capability and its own acceptance item. Who may download is decided in TD-14; under its recommended option, unlike streaming, it requires authentication. The mechanism must also force a file-save rather than inline playback, and the same reasoning that keeps 10 GiB uploads out of the API applies to 10 GiB downloads.
 
 **Options:**
 
 ### Option A: `302` to a presigned GET with `ResponseContentDisposition: attachment`
 - After the JWT and ownership checks, the API signs a short-TTL GET URL carrying `response-content-disposition=attachment; filename="..."`. The SDK documents that response-header overrides are only honoured on a signed request, so the header cannot be injected by an anonymous caller.
 - **Pros:** Bytes bypass the API entirely. The save-as behaviour is enforced by storage from signed parameters. Reuses the presigning machinery TD-02 and TD-07 already require. The auth gate stays in the API, where the JWT lives.
-- **Cons:** The filename flows into a response header, making sanitization (path separators, CR/LF, quotes, length) a real injection surface — mitigated by a pure, unit-testable sanitizer. The signed URL remains usable for its TTL after issuance (Constraint 3).
+- **Cons:** The filename flows into a response header, making sanitization (path separators, CR/LF, quotes, length) a real injection surface — mitigated by a pure, unit-testable sanitizer. The signed URL remains usable for its TTL after issuance (see TD-14).
 
 ### Option B: Proxy the download through the API
 - The API streams the object body to the client with its own `Content-Disposition`.
@@ -283,9 +288,9 @@ These are fixed inputs to the research, recorded so the planning stage can trace
 ### Option C: Reuse the streaming URL unchanged
 - Point download at the same presigned URL as playback.
 - **Pros:** No additional code at all.
-- **Cons:** Without `attachment` the browser plays the file inline instead of saving it, so the capability is not actually delivered. It also discards the authentication gate that distinguishes download from watching in the authorization model.
+- **Cons:** Without `attachment` the browser plays the file inline instead of saving it, so the capability is not actually delivered. It also discards the authentication gate that distinguishes download from watching under TD-14's recommended model.
 
-**Recommendation:** **Option A (`302` with signed `attachment` disposition)** — symmetric with the upload decision (large payloads never traverse the API) and with the streaming decision (storage serves the bytes), while keeping authentication at the only layer that can enforce it. Option C fails the requirement outright; Option B reintroduces the byte-path problem on egress.
+**Recommendation:** **Option A (`302` with signed `attachment` disposition)** — symmetric with the upload decision (large payloads never traverse the API) and with the streaming decision (storage serves the bytes), while keeping whatever access gate TD-14 settles at the only layer that can enforce it (the API, where the JWT lives). Option C fails the requirement outright; Option B reintroduces the byte-path problem on egress.
 
 **Decision:** _[pending]_
 
@@ -433,7 +438,7 @@ These are fixed inputs to the research, recorded so the planning stage can trace
 ### Option A: S3-only service, tested against the Compose MinIO
 - A single `StorageService` speaking S3 via the chosen client. Integration tests run against the real `minio` service, with a small part size (5 MiB, the S3 minimum) so a real two-part multipart upload completes in under a second.
 - **Pros:** Tests exercise the mechanism that actually ships — signature correctness, path-style addressing, Range/`206` behaviour and multipart assembly are all properties no mock reproduces. Satisfies the challenge's infra-real requirement directly. No dead driver to maintain.
-- **Cons:** Storage integration tests require the Compose stack to be up, so they cannot run in a bare checkout. Contradicts the current testing-guide reference, which must then be updated in the phase's closing task (a documentation fix, tracked separately from this phase's code scope).
+- **Cons:** Storage integration tests require the Compose stack to be up, so they cannot run in a bare checkout. Contradicts the current testing-guide reference, which must then be updated within this phase (see Recommendation).
 
 ### Option B: Driver abstraction with local-filesystem and S3 drivers (current guide)
 - Keep the guide's shape: an interface with a `local` driver used in tests and an `s3` driver in production.
@@ -445,7 +450,40 @@ These are fixed inputs to the research, recorded so the planning stage can trace
 - **Pros:** Tests are self-contained and isolated per run; no dependence on an already-running stack.
 - **Cons:** Adds a container-orchestration dependency and Docker-socket access to the test environment, and the project's established pattern is already to test against the Compose services (the nine existing `*.integration-spec.ts` files run against the Compose `db`). Diverging for storage alone adds a second testing idiom for no gain the Compose service does not already provide.
 
-**Recommendation:** **Option A (S3-only against the Compose MinIO)** — the presigning requirement makes the local driver not merely weaker but structurally unable to exercise the phase's core contract, and the challenge explicitly asks for real infrastructure in the tests. It also follows the project's existing precedent of integration-testing against Compose services rather than introducing a second mechanism. This decision supersedes the guidance in the testing guide's `external-systems.md` for object storage; updating that reference belongs to the phase's closing documentation task, since `docs/desafio.txt` requires AI-foundation docs to stay consistent with the code.
+**Recommendation:** **Option A (S3-only against the Compose MinIO)** — the presigning requirement makes the local driver not merely weaker but structurally unable to exercise the phase's core contract, and the challenge explicitly asks for real infrastructure in the tests. It also follows the project's existing precedent of integration-testing against Compose services rather than introducing a second mechanism. This decision supersedes the guidance in the testing guide's `external-systems.md` for object storage. The project owner set the precedence: `docs/desafio.txt` is the evaluation contract and governs where it conflicts with the repository's skills. If this option is decided, the phase plan carries the update of `.claude/skills/testing-guide-nestjs-project/references/external-systems.md` (object storage: test against the Compose MinIO, no local-filesystem driver) as an explicit deliverable of its closing SI, for two reasons: (i) the skill is loaded automatically whenever tests are written, so leaving it unchanged would keep steering later work toward a fake storage that the challenge forbids; (ii) `docs/desafio.txt` requires the AI documentation to be consistent with the code at delivery. The skill is not edited before this TD is decided.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-14: Authorization Model for Video Endpoints
+
+**Scope:** Backend
+
+**Capability:** Transversal — covers: `Upload de vídeos com suporte a arquivos de até 10GB sem impacto na performance`, `Pré-cadastro automático do vídeo como rascunho ao iniciar o upload`, `Reprodução via streaming (sem necessidade de download completo)`, `Download do vídeo pelo usuário`
+
+**Context:** The plan's Authorization Matrix needs a source for who may call each video endpoint. Two inputs bound it. `CLAUDE.md` describes the platform as "Anonymous users can watch freely; social features (comments, subscriptions, likes) require authentication", and Phase 02 already ships a global JWT guard with `@Public()` as the opt-out. Videos belong to a channel (1:1 with its user), so producing endpoints need an ownership check on top of authentication. The project owner expressed a preference for Option A while scoping the phase; it is recorded here as the recommendation and is confirmed at `/plan-resolve` like every other TD.
+
+**Options:**
+
+### Option A: Open consumption, closed production; download authenticated (YouTube model)
+- Producing (`POST /videos`, part-URL re-issuance, `POST .../upload/complete`, `DELETE /videos/:id`) and the owner's status view (`GET /videos/:public_id/status`) require authentication **and** channel ownership. Public metadata (`GET /videos/:public_id`, only `ready`) and streaming (`GET /videos/:public_id/stream`) are `@Public()`. Download (`GET /videos/:public_id/download`) requires authentication, but not ownership.
+- **Pros:** Matches `CLAUDE.md` ("Anonymous users can watch freely"). Uses the existing guard model as-is: global JWT plus `@Public()` on the two read routes. Download behind login gives a product gate at a cheap cost (short TTL + `attachment`).
+- **Cons:** Because streaming is served directly from storage (Constraint 2), a presigned URL is a *capability URL*: whoever holds it can read for its TTL. "Download requires login" is therefore a product gate at URL-issuance time, not a cryptographic boundary over the bytes, since the same content is already publicly readable via streaming. This must be stated in the plan so it is not read as an authorization defect.
+
+### Option B: Everything authenticated
+- Every video endpoint, including metadata and streaming, requires a JWT.
+- **Pros:** Single rule, no `@Public()` routes in the module; smallest attack surface.
+- **Cons:** Contradicts `CLAUDE.md` ("Anonymous users can watch freely") and the later public-viewing phases (Phase 05's video page and Phase 07's home page/search) that build on these endpoints. It would have to be reverted then.
+
+### Option C: Fully open consumption (download also anonymous)
+- As Option A, but download is also `@Public()`.
+- **Pros:** Consistent with the capability-URL reality above: if streaming is public, download adds no new exposure. One fewer authenticated path to test.
+- **Cons:** The capability "Download do vídeo pelo usuário" loses the distinction between a viewer and a signed-in user that Option A keeps, and with it the product hook (future quotas, audit, per-user limits) that only exists when the caller is identified.
+
+**Rules common to all options** (to be carried into the plan's Authorization Matrix whatever option is chosen): a video owned by another channel yields **404, never 403**, so existence is not leaked; public metadata returns only `ready` videos, and every other status yields 404; the inherited global throttler (Constraint 3, `ttl: 60000, limit: 10`) needs per-route overrides — an elevated `@Throttle` on status polling and part-URL re-issuance, `@SkipThrottle()` on streaming.
+
+**Recommendation:** **Option A (YouTube model)** — it matches the platform behaviour `CLAUDE.md` already documents (anonymous watching), fits the Phase 02 guard model without new mechanisms (global JWT, `@Public()` on metadata and stream only), and keeps download a signed-in action as the project owner indicated. Endpoint matrix under this option: producing endpoints (`POST /videos`, part-URL re-issuance, `POST .../upload/complete`, `DELETE /videos/:id`) and `GET .../status` → authenticated + channel owner; `GET /videos/:public_id` (only `ready`) and `GET .../stream` → `@Public()`; `GET .../download` → authenticated. Other-channel access yields 404, not 403. Throttling: the inherited global limit of 10 req/min would break status polling, part-URL re-issuance and streaming, so those routes get per-route overrides (elevated `@Throttle`, `@SkipThrottle()` on stream). The plan must record that, with streaming served directly from storage, presigned URLs are capability URLs for their TTL, so authenticated download is a product gate at URL issuance (JWT + short TTL + `attachment`) rather than a cryptographic boundary.
 
 **Decision:** _[pending]_
 
@@ -459,6 +497,7 @@ These are fixed inputs to the research, recorded so the planning stage can trace
 - **TD-10** presupposes TD-01 — retry policy, DLQ semantics and the reconciliation sweep are shaped by the queue's native capabilities.
 - **TD-13** presupposes TD-02 — the abstraction's shape is determined by whether presigning is part of the contract.
 - **TD-06** presupposes TD-04 — how FFmpeg is invoked depends on how the binary reaches the image.
+- **TD-07** and **TD-08** presuppose TD-14 — the access gate on streaming and download is set there; the delivery mechanisms only carry it out.
 
 ---
 
@@ -467,7 +506,7 @@ These are fixed inputs to the research, recorded so the planning stage can trace
 | ID | Scope | Decision | Recommendation | Choice |
 |----|-------|----------|---------------|--------|
 | TD-01 | Backend | Queue Technology | A (BullMQ + Redis via `@nestjs/bullmq`) | _[pending]_ |
-| TD-02 | Cross-layer | 10GB Upload Strategy | A (Presigned multipart, direct to storage) | _[pending]_ |
+| TD-02 | Backend | 10GB Upload Strategy | A (Presigned multipart, direct to storage) | _[pending]_ |
 | TD-03 | Backend | How the API Learns the Upload Finished | A (Client `POST .../upload/complete`) | _[pending]_ |
 | TD-04 | Backend | Worker Topology and FFmpeg Availability | A (Separate entrypoint in `nestjs-project`) | _[pending]_ |
 | TD-05 | Backend | How the Worker Reads Video Bytes | A (`ffprobe` over presigned HTTP URL) | _[pending]_ |
@@ -479,3 +518,4 @@ These are fixed inputs to the research, recorded so the planning stage can trace
 | TD-11 | Backend | Bucket and Key Organization | B (Two buckets: private videos, public thumbnails) | _[pending]_ |
 | TD-12 | Backend | S3 Client Library and Endpoint Configuration | A (`@aws-sdk/client-s3` + `s3-request-presigner`) | _[pending]_ |
 | TD-13 | Backend | Storage Abstraction and Test Strategy | A (S3-only against Compose MinIO) | _[pending]_ |
+| TD-14 | Backend | Authorization Model for Video Endpoints | A (Open consumption, closed production; download authenticated) | _[pending]_ |
