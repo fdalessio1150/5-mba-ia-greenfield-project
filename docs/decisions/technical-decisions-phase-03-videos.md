@@ -235,6 +235,10 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 
 **Decision:** A (`execFile` behind injectable runner)
 
+**Revisions:**
+- 2026-12-06 — Metadata persisted as nine typed columns on the video row, with no raw-probe JSON field: duration, width, height, video codec, audio codec (null when there is no audio stream), container format, real byte size, frame rate and bitrate. Width and height are stored in display orientation (rotation metadata applied), so a portrait phone recording is not persisted as landscape. The failure reason stays in TD-10's `error_reason`; the probe's output and stderr go to the worker log together with the video id for troubleshooting, not to the database. Rationale: the project owner chose typed columns (queryable, testable, part of the API contract) over a schemaless field; frame rate and bitrate come from the same `ffprobe` call at no extra cost. (Resolves AMB-1 of the phase validation.)
+- 2026-12-06 — Thumbnail frame taken at 10% of the probed duration (a single frame, seeking to that offset). The offset always falls inside the video, so short videos need no special case, and it usually skips black opening frames; no black-frame detection is attempted. Rationale: deterministic and assertable in tests, and it reuses the duration already probed; FFmpeg's representative-frame filter was rejected because it decodes a batch of frames over HTTP. (Resolves AMB-2 of the phase validation.)
+
 ---
 
 ## TD-07: Streaming Delivery
@@ -363,6 +367,9 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 **Recommendation:** **Option A (four states)** — it maps one-to-one onto the acceptance criterion and avoids Option B's unmaintainable state. The remaining semantics this TD must settle alongside the state set: (i) **failure classification** — deterministic failures (corrupt file, no video stream) short-circuit retries, while transient ones (storage 5xx, network) rethrow so the queue retries with backoff; retrying a corrupt file three times is pure waste. (ii) **The three-layer `catch` split** that satisfies `nestjs-services.md`: the processing *service* never swallows; the queue *processor* catches only to classify and **rethrows**, because the queue needs the throw to drive retry; and only the *terminal-failure listener* logs without rethrowing — rethrowing there would take down the worker. That listener is precisely the rule's documented "background task / event handler" carve-out, and recording it here keeps a reviewer from reading it as a violation. (iii) **Column representation** — a `varchar` + check constraint evolves more cheaply than a Postgres `ENUM` given Phase 04's upcoming visibility states, and the migration's `down()` must drop the type if an enum is chosen. (iv) **Reconciliation sweep** — closes the two gaps no client closes: orphan drafts (abort the multipart, remove the row) and `processing` rows stranded by an API crash between commit and enqueue (re-enqueue). This is the net that makes TD-01 Option A's lost-job window acceptable, and it is the first item to cut if the phase runs long — in which case the gaps become documented limitations rather than silent bugs.
 
 **Decision:** A (Four states: draft/processing/ready/error)
+
+**Revisions:**
+- 2026-12-06 — Boundary with Phase 04: `status` carries only the processing lifecycle; `draft` is the challenge's "rascunho" (pre-registered, upload not finished). Phase 04's draft→publication flow and public/unlisted visibility will live in a separate field, never as new values of `status`; the varchar + check note in (iii) applies to the lifecycle only. Rationale: Phase 04 is outside this challenge, and keeping the two axes apart avoids overloading the word "rascunho". (Resolves AMB-3 of the phase validation.)
 
 ---
 
@@ -493,6 +500,9 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 **Recommendation:** **Option A (open consumption, closed production)** — it matches the platform behaviour `CLAUDE.md` already documents (anonymous watching), fits the Phase 02 guard model without new mechanisms (global JWT, `@Public()` on metadata and stream only), and keeps download a signed-in action as the project owner indicated. Endpoint matrix under this option: producing endpoints (`POST /videos`, part-URL re-issuance, `POST .../upload/complete`, `DELETE /videos/:id`) and `GET .../status` → authenticated + channel owner; `GET /videos/:public_id` (only `ready`) and `GET .../stream` → `@Public()`; `GET .../download` → authenticated. Other-channel access yields 404, not 403. Throttling: the inherited global limit of 10 req/min would break status polling, part-URL re-issuance and streaming, so those routes get per-route overrides (elevated `@Throttle`, `@SkipThrottle()` on stream). The plan must record that, with streaming served directly from storage, presigned URLs are capability URLs for their TTL, so authenticated download is a product gate at URL issuance (JWT + short TTL + `attachment`) rather than a cryptographic boundary.
 
 **Decision:** A (Open consumption, closed production; download authenticated) — watching is open to anyone: public metadata of `ready` videos and streaming require no login
+
+**Revisions:**
+- 2026-12-06 — Phase 03 boundary: a `ready` video is watchable by anyone holding its link (this phase ships no listing, so access is link-only in practice); publication and visibility belong to Phase 04 and will gate on a separate field (see the TD-10 revision). `DELETE /videos/:id` ships in this phase (authenticated channel owner; removes the video's prefix in both buckets per TD-16). Editing video information (title, description, category, custom thumbnail) is Phase 04; the title is supplied at `POST /videos`. Rationale: the project owner confirmed that Phase 04 is outside this challenge and kept the endpoint matrix and TD-16's deletion rule as decided. (Resolves AMB-3 of the phase validation.)
 
 ---
 

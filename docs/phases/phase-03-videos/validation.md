@@ -2,20 +2,23 @@
 kind: phase
 name: phase-03-videos
 status: dirty
-issue_count: 3
+issue_count: 0
 sources_mtime:
   docs/phases/phase-03-videos/context.md: "2026-12-06T17:16:39-03:00"
   docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-06T17:12:53-03:00"
 issues:
   - id: AMB-1
-    status: open
+    status: resolved
     summary: "Which metadata 'extração de duração e metadados' must extract and persist"
+    resolved_by: phase-03-videos/TD-06
   - id: AMB-2
-    status: open
+    status: resolved
     summary: "Which frame becomes the thumbnail and how short/odd videos are handled"
+    resolved_by: phase-03-videos/TD-06
   - id: AMB-3
-    status: open
+    status: resolved
     summary: "Phase 04 boundary: public visibility of ready videos and delete/edit ops"
+    resolved_by: phase-03-videos/TD-14
   - id: MD-1
     status: resolved
     summary: "No TD decides accepted input formats/codecs vs browser playback"
@@ -89,9 +92,7 @@ _None._
 
 ### Ambiguities
 
-- **AMB-1** — The capability "Processamento automático do vídeo após upload (extração de duração e metadados)" names duration explicitly but leaves "metadados" open. TD-05/TD-06 decide *how* the worker probes (`ffprobe` over a presigned URL, `execFile` behind an injectable runner) and TD-15 decides which container/codecs are *accepted*, but no TD says which probed fields are persisted on the video row (e.g., width/height, video/audio codec, frame rate, bitrate, container, real byte size) or whether the raw probe output is kept. That set drives the Data Model columns, the response shape of `GET /videos/:public_id` and the processing tests, so `/plan-build` cannot derive it without asking. Explicit choice: fix the metadata set — (a) first-class columns for a named field list, (b) a few first-class columns plus a semi-structured (`jsonb`) field for the rest, or (c) duration only plus the raw probe output — recorded in `/plan-resolve` as a revision of the TD that owns processing output (TD-05/TD-06).
-- **AMB-2** — The capability "Geração automática de thumbnail a partir de um frame do vídeo" does not say which frame. The choice implies edge cases nothing in scope settles: videos shorter than the chosen offset, and black or blank opening frames. (A missing video stream is already settled: TD-15's allowlist requires a video stream and TD-10(i) classifies its absence as a deterministic failure.) Explicit choice: define the frame-selection rule (fixed offset, percentage of duration, or FFmpeg's representative-frame filter) and its fallback for short videos in `/plan-resolve`.
-- **AMB-3** — Boundary with the neighbor "Fase 04 — Gerenciamento de Vídeos e Canal". Scope ends the lifecycle at `ready`, and TD-14 makes `GET /videos/:public_id` (only `ready`) and the stream `@Public()`, but scope does not say whether a `ready` video is publicly watchable already in this phase or only after a publication step owned by Phase 04 — and this phase's `draft` (upload not complete) collides with Phase 04's own "rascunho/publicação" vocabulary. Scope also does not say whether removal and title/metadata editing ship here: TD-14's endpoint matrix lists `DELETE /videos/:id` and TD-16's "deleting a video deletes its prefix in both buckets" depends on it, while Phase 04 lists video management. Explicit choice: state in `/plan-resolve` what Phase 03 exposes (readiness vs. publication; whether delete and/or edit ship here) and what is left to Phase 04, so the API Contracts and Authorization Matrix stop at the right edge.
+_None._ _(AMB-1..AMB-3 resolved — see Resolved Issues.)_
 
 ### Missing Decisions
 
@@ -115,6 +116,9 @@ _None._ _(UI Inventory deferred — check not applicable.)_
 
 ## Resolved Issues
 
+- **AMB-1** _(resolved_by phase-03-videos/TD-06)_ — Metadata set fixed as nine typed columns, no raw-probe JSON: duration, width, height (display orientation, rotation applied), video codec, audio codec (null without audio), container format, real byte size, frame rate, bitrate. Failure reason stays in TD-10's `error_reason`; probe output goes to the worker log. Recorded as a revision of TD-06.
+- **AMB-2** _(resolved_by phase-03-videos/TD-06)_ — Thumbnail frame at 10% of the probed duration; always inside the video, so no short-video special case; no black-frame detection. Recorded as a revision of TD-06.
+- **AMB-3** _(resolved_by phase-03-videos/TD-14)_ — Phase 04 is outside this challenge. A `ready` video is watchable by anyone with its link (no listing in this phase); publication/visibility will be a separate field in Phase 04, never new `status` values (revision of TD-10). `DELETE /videos/:id` ships here (owner only, TD-16 prefix cleanup); editing video information is Phase 04; the title is supplied at `POST /videos` (revision of TD-14).
 - **MD-1** _(resolved_by phase-03-videos/TD-15)_ — Accepted input formats vs. browser playback. Decision **B (Allowlist declared at upload start, verified by `ffprobe`)**: MP4 + H.264 + AAC/MP3, or WebM + VP8/VP9 + Opus/Vorbis; audio optional; HEVC/AV1 excluded; rejection is a deterministic `UNSUPPORTED_FORMAT` failure.
 - **OQ-1** _(resolved_by phase-03-videos/TD-01)_ — Decision **A (BullMQ + Redis via `@nestjs/bullmq`)**. Libraries: `@nestjs/bullmq`, `bullmq`.
 - **OQ-2** _(resolved_by phase-03-videos/TD-02)_ — Decision **A (Presigned multipart, direct to storage)**, resumable via `ListParts`, checksum per part.
