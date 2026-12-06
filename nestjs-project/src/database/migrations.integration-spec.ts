@@ -14,6 +14,12 @@ const MANAGED_TABLES = [
   'verification_tokens',
 ];
 
+// Enum types created by the migrations. Dropping the tables does not drop these,
+// and the migrations issue bare `CREATE TYPE` (no IF NOT EXISTS) — so a leftover
+// type makes `runMigrations()` fail with "type already exists" whenever this
+// suite runs against an already-migrated database.
+const MANAGED_TYPES = ['verification_tokens_type_enum'];
+
 describe('Database migrations (integration)', () => {
   let dataSource: DataSource;
 
@@ -31,19 +37,28 @@ describe('Database migrations (integration)', () => {
 
     await dataSource.initialize();
 
-    await Promise.all([
-      ...MANAGED_TABLES.map((table) =>
-        dataSource.query(`DROP TABLE IF EXISTS "${table}" CASCADE`),
-      ),
-      dataSource.query(`DROP TABLE IF EXISTS "migrations" CASCADE`),
-    ]);
+    // Sequential, not Promise.all: concurrent `DROP TABLE ... CASCADE` on
+    // FK-linked tables takes ACCESS EXCLUSIVE locks in nondeterministic order
+    // and deadlocks.
+    for (const table of [...MANAGED_TABLES, 'migrations']) {
+      await dataSource.query(`DROP TABLE IF EXISTS "${table}" CASCADE`);
+    }
+    for (const type of MANAGED_TYPES) {
+      await dataSource.query(`DROP TYPE IF EXISTS "${type}" CASCADE`);
+    }
   });
 
   afterAll(async () => {
     // The second test undoes the last migration, leaving token tables missing.
     // Re-apply so the shared DB is fully migrated when subsequent suites run.
-    await dataSource.runMigrations();
-    await dataSource.destroy();
+    // `finally` is load-bearing: if the re-apply throws, an undestroyed
+    // DataSource keeps a pg handle open and Jest never exits — the whole run
+    // hangs with no output instead of reporting the failure.
+    try {
+      await dataSource.runMigrations();
+    } finally {
+      await dataSource.destroy();
+    }
   });
 
   it('should apply all migrations and create all four tables', async () => {

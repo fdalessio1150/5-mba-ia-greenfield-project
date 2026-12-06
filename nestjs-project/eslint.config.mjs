@@ -32,4 +32,19 @@ export default tseslint.config(
       "prettier/prettier": ["error", { endOfLine: "auto" }],
     },
   },
+  {
+    // `expect(mock.method)` is the canonical Jest assertion for a mocked
+    // method, and it is exactly what unbound-method flags. typescript-eslint
+    // documents disabling the rule in test files as the supported answer
+    // (the alternative is adopting eslint-plugin-jest's Jest-aware variant).
+    // Scoped to test files only, so production code keeps the check.
+    files: [
+      '**/*.spec.ts',
+      '**/*.integration-spec.ts',
+      '**/*.e2e-spec.ts',
+    ],
+    rules: {
+      '@typescript-eslint/unbound-method': 'off',
+    },
+  },
 );
