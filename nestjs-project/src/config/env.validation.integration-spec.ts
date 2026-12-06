@@ -1,3 +1,4 @@
+import * as Joi from 'joi';
 import { envValidationSchema } from './env.validation';
 
 const requiredEnv = {
@@ -8,7 +9,9 @@ const requiredEnv = {
   JWT_REFRESH_SECRET: 'refresh-secret',
 };
 
-const validate = (env: Record<string, string>) =>
+const validate = (
+  env: Record<string, string>,
+): Joi.ValidationResult<Record<string, string>> =>
   envValidationSchema.validate(
     { ...requiredEnv, ...env },
     { allowUnknown: true, abortEarly: false },
@@ -32,8 +35,12 @@ describe('envValidationSchema — SWAGGER_ENABLED', () => {
   });
 
   it('should apply default false when SWAGGER_ENABLED is not set', () => {
-    const { value, error } = validate({});
-    expect(error).toBeUndefined();
-    expect(value.SWAGGER_ENABLED).toBe('false');
+    const result = validate({});
+    expect(result.error).toBeUndefined();
+    // ValidationResult is a discriminated union: `value` is only typed on the
+    // error-free branch. Narrow instead of casting, so a future regression
+    // fails loudly here rather than silently reading from `any`.
+    if (result.error) throw result.error;
+    expect(result.value.SWAGGER_ENABLED).toBe('false');
   });
 });
