@@ -3,7 +3,7 @@ scope_type: phase
 related_phases: [3]
 status: decided
 date: 2026-12-06
-scope_description: "Backend foundation for video upload and processing: queue technology, 10GB upload strategy, upload-completion handoff, video worker topology and FFmpeg access, metadata/thumbnail extraction, streaming and download delivery, unique public URL identifier, video status lifecycle and failure semantics, object storage organization/client, the authorization model for video endpoints, and the accepted input formats for browser playback."
+scope_description: "Backend foundation for video upload and processing: queue technology, 10GB upload strategy, upload-completion handoff, video worker topology and FFmpeg access, metadata/thumbnail extraction, streaming and download delivery, unique public URL identifier, video status lifecycle and failure semantics, object storage organization/client, the authorization model for video endpoints, the accepted input formats for browser playback, and storage retention and cleanup."
 ---
 
 # Technical Decisions — Phase 03: Upload e Processamento de Vídeos
@@ -38,7 +38,7 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 | "Como o worker roda (processo/container separado) e como ele extrai metadados e gera o thumbnail (FFmpeg/ffprobe)" | TD-04 (process, container, FFmpeg in the image), TD-05 (how the worker reads the bytes), TD-06 (how FFmpeg is invoked) |
 | "A estratégia de URL única e a de streaming" | TD-09 (unique URL), TD-07 (streaming); download, a separate capability, in TD-08 |
 | "O ciclo de status do vídeo e o que acontece em caso de falha no processamento" | TD-10 |
-| Object storage — "como usá-lo (organização de buckets/chaves, upload pré-assinado)" | TD-11 (buckets/keys), TD-12 (client and endpoints), TD-13 (abstraction and test strategy) |
+| Object storage — "como usá-lo (organização de buckets/chaves, upload pré-assinado)" | TD-11 (buckets/keys), TD-12 (client and endpoints), TD-13 (abstraction and test strategy), TD-16 (retention and cleanup, per `docs/project-plan.md` §4 "Armazenamento") |
 | Access rules across upload, streaming and download (needed by the plan's Authorization Matrix) | TD-14 |
 | Which uploaded formats can actually be streamed (raised by `/plan-validate` as MD-1; ties upload, processing and "Reprodução via streaming") | TD-15 |
 
@@ -395,6 +395,9 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 
 **Decision:** B (Two buckets: private videos, public thumbnails)
 
+**Revisions:**
+- 2026-12-06 — Key layout fixed within Option B: videos bucket `<channel-id>/<video-id>/original`, thumbnails bucket `<channel-id>/<video-id>/thumbnail.jpg`, both ids internal UUIDs (never user-supplied text). The thumbnails bucket's anonymous policy grants only `s3:GetObject` (read a known key), never listing. Rationale: the project owner chose to group objects by owning channel for readability and for removing a channel's objects by prefix; the transfer cost noted under Option C does not apply because a channel is 1:1 with its user and not transferable. Exposing the channel UUID in stream and thumbnail URLs grants no access (every permission is checked by the API, video objects are private), and the GetObject-only policy prevents enumerating a channel's videos through the public bucket.
+
 ---
 
 ## TD-12: S3 Client Library and Endpoint Configuration
@@ -529,6 +532,42 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 
 ---
 
+## TD-16: Storage Retention and Cleanup
+
+**Scope:** Backend
+
+**Capability:** Transversal — covers: `Serviço de armazenamento de arquivos (vídeos e thumbnails)`, `Upload de vídeos com suporte a arquivos de até 10GB sem impacto na performance`
+
+**Context:** `docs/project-plan.md` §4 Pontos de Atenção: "vídeos grandes consomem muito espaço. É importante planejar o crescimento e os custos de armazenamento desde o início." Each video can hold up to 10 GiB, so every object that outlives its usefulness is expensive. Four object fates have to be covered. (1) **Abandoned uploads:** the parts of an unfinished multipart occupy space invisibly. Storage cannot clean them up by itself here: per MinIO's S3-compatibility reference, MinIO does not support the `AbortIncompleteMultipartUpload` lifecycle action, and its `ListMultipartUploads` requires the exact object name as a prefix, so the application must abort each upload using the `uploadId` stored in the video row (the reconciliation sweep of TD-10). (2) **Originals of videos that end in `error`:** a deterministic failure (unreadable file, `UNSUPPORTED_FORMAT` per TD-15) leaves up to 10 GiB that can never become playable; a failure after exhausted transient retries might succeed if reprocessed. (3) **Deleted videos:** their original and thumbnail must go too; whether deletion ships in this phase is AMB-3, but the rule is needed by whichever phase ships it. (4) **`ready` videos** are product data and are kept indefinitely. All objects of one video share one key prefix (TD-11), so removing a video's objects is a single prefix deletion in each bucket.
+
+**Options:**
+
+### Option A: Clean up at the event, with the sweep as catch-up
+- The worker deletes the original right after a deterministic failure; the row stays as `error` with its `error_reason`, so the owner still sees why. After exhausted transient retries, the original is kept and the sweep deletes it after a grace period. The sweep aborts abandoned multiparts and removes their rows (TD-10). Deleting a video removes its prefix in both buckets. If a deletion fails (storage unavailable), the sweep retries it later.
+- **Pros:** Space is reclaimed as soon as a file is known to be useless. Uses only mechanisms the phase already builds (worker, sweep, S3 client), so it is portable between MinIO and S3 and testable against the Compose MinIO. Each rule is a direct, assertable effect.
+- **Cons:** Deleting a deterministic-failure original immediately removes the chance to inspect it. Cleanup correctness becomes application code to test, including the failure-to-delete path.
+
+### Option B: Sweep-only, with a grace period for every `error`
+- No deletion at the event. The sweep removes originals of `error` videos older than N days, aborts abandoned multiparts and removes deleted videos' prefixes.
+- **Pros:** One place owns all cleanup. Keeps every failed file for N days, leaving room for diagnosis.
+- **Cons:** Holds up to 10 GiB per failed video for the whole grace period, even when the failure is known to be permanent. Cleanup latency equals the sweep interval plus the grace period.
+
+### Option C: Storage-native lifecycle rules
+- Bucket lifecycle rules expire objects by prefix or tag (for example, tag the original of an `error` video and expire it after N days via `mc ilm rule add` / `PutBucketLifecycle`).
+- **Pros:** Storage enforces retention even if application code has a bug. Rules are declarative.
+- **Cons:** Does not remove the sweep: MinIO cannot abort incomplete multiparts through lifecycle, so the application still owns case (1). Rules live in the storage bootstrap rather than in code, and they run on the storage's own schedule, which makes them hard to assert deterministically in tests. Tag-based filtering would need to be verified on MinIO before relying on it.
+
+### Option D: No cleanup beyond abandoned uploads
+- Only the TD-10 sweep runs; `error` originals and deleted videos' objects stay in storage, recorded as a known limitation.
+- **Pros:** Least work.
+- **Cons:** Contradicts §4's "desde o início": failed 10 GiB uploads accumulate with no bound.
+
+**Recommendation:** **Option A (clean up at the event, sweep as catch-up)** — a deterministic failure can never become playable, so keeping its original has no product value; the row keeps the reason the owner needs. Space is reclaimed immediately where the outcome is certain, and kept for a grace period only where reprocessing could still succeed. It relies only on mechanisms this phase already builds, stays portable between MinIO and S3, and every rule is assertable against the Compose MinIO. Option C cannot replace the sweep on MinIO, and Option D leaves §4 unaddressed. Grace period and sweep interval are plan parameters.
+
+**Decision:** A (Clean up at the event, sweep as catch-up)
+
+---
+
 ## Decision Dependencies
 
 - **TD-03** presupposes TD-02 — the completion signal only makes sense once the upload protocol is fixed (and is near-forced by Option A).
@@ -539,6 +578,7 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 - **TD-06** presupposes TD-04 — how FFmpeg is invoked depends on how the binary reaches the image.
 - **TD-07** and **TD-08** presuppose TD-14 — the access gate on streaming and download is set there; the delivery mechanisms only carry it out.
 - **TD-15** presupposes TD-05 and TD-06 — the format check reuses the `ffprobe` result they produce — and feeds TD-10, whose deterministic-failure path carries the `UNSUPPORTED_FORMAT` rejection. It also bounds TD-07: streaming serves the stored file unchanged, so the formats accepted here are the formats played.
+- **TD-16** presupposes TD-10 (the sweep it extends), TD-11 (the per-video key prefix that makes deletion one operation per bucket) and TD-15 (which failures are deterministic).
 
 ---
 
@@ -561,3 +601,4 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 | TD-13 | Backend | Storage Abstraction and Test Strategy | A (S3-only against Compose MinIO) | A (S3-only against Compose MinIO) |
 | TD-14 | Backend | Authorization Model for Video Endpoints | A (Open consumption, closed production; download authenticated) | A (Open consumption, closed production) |
 | TD-15 | Backend | Accepted Input Formats and Browser Playback Compatibility | B (Allowlist declared at upload start, verified by `ffprobe`) | B (Format allowlist) |
+| TD-16 | Backend | Storage Retention and Cleanup | A (Clean up at the event, sweep as catch-up) | A (Event cleanup + sweep) |
