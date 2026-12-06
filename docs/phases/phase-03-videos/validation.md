@@ -1,11 +1,11 @@
 ---
 kind: phase
 name: phase-03-videos
-status: dirty
+status: clean
 issue_count: 0
 sources_mtime:
-  docs/phases/phase-03-videos/context.md: "2026-12-06T17:16:39-03:00"
-  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-06T17:12:53-03:00"
+  docs/phases/phase-03-videos/context.md: "2026-12-06T17:35:26-03:00"
+  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-06T17:32:47-03:00"
 issues:
   - id: AMB-1
     status: resolved
@@ -92,7 +92,7 @@ _None._
 
 ### Ambiguities
 
-_None._ _(AMB-1..AMB-3 resolved — see Resolved Issues.)_
+_None._
 
 ### Missing Decisions
 
