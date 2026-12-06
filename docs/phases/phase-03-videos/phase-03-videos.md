@@ -31,7 +31,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 4. Criar `src/config/storage.config.ts`, `src/config/queue.config.ts` e `src/config/video.config.ts` com `registerAs`, e estender `src/config/env.validation.ts`, `.env` e `.env.example` (per `phase-01-configuracao-base/TD-03`, `phase-03-videos/TD-12`). Variáveis e defaults Joi:
    - storage: `STORAGE_ENDPOINT=http://minio:9000`, `STORAGE_PUBLIC_ENDPOINT=http://minio:9000`, `STORAGE_REGION=us-east-1`, `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY`, `STORAGE_VIDEOS_BUCKET=videos`, `STORAGE_THUMBNAILS_BUCKET=thumbnails`;
    - fila: `QUEUE_HOST=redis`, `QUEUE_PORT=6379`;
-   - vídeo: `VIDEO_MAX_SIZE_BYTES=10737418240`, `VIDEO_PART_SIZE_BYTES=67108864` (mínimo 5 MiB), `VIDEO_UPLOAD_URL_TTL_SECONDS=3600`, `VIDEO_STREAM_URL_TTL_SECONDS=14400`, `VIDEO_DOWNLOAD_URL_TTL_SECONDS=900`, `VIDEO_WORKER_URL_TTL_SECONDS=900`, `VIDEO_JOB_ATTEMPTS=3`, `VIDEO_JOB_BACKOFF_MS=5000`, `VIDEO_WORKER_CONCURRENCY=2`, `VIDEO_FFMPEG_TIMEOUT_MS=120000`, `VIDEO_SWEEP_INTERVAL_MS=900000`, `VIDEO_ORPHAN_DRAFT_HOURS=24`, `VIDEO_STUCK_PROCESSING_MINUTES=30`, `VIDEO_FAILED_ORIGINAL_RETENTION_DAYS=7`.
+   - vídeo: `VIDEO_MAX_SIZE_BYTES=10737418240`, `VIDEO_PART_SIZE_BYTES=67108864` (mínimo 5 MiB), `VIDEO_UPLOAD_URL_TTL_SECONDS=3600`, `VIDEO_STREAM_URL_TTL_SECONDS=14400`, `VIDEO_DOWNLOAD_URL_TTL_SECONDS=900`, `VIDEO_WORKER_URL_TTL_SECONDS=900`, `VIDEO_JOB_ATTEMPTS=3`, `VIDEO_JOB_BACKOFF_MS=5000`, `VIDEO_WORKER_CONCURRENCY=2`, `VIDEO_FFMPEG_TIMEOUT_MS=120000`, `VIDEO_SWEEP_INTERVAL_MS=900000`, `VIDEO_ORPHAN_DRAFT_HOURS=24`, `VIDEO_STUCK_PROCESSING_MINUTES=30`, `VIDEO_STUCK_CLEANUP_MINUTES=30`, `VIDEO_FAILED_ORIGINAL_RETENTION_DAYS=7`.
 
 **Tests:**
 
@@ -89,8 +89,8 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 
 1. Criar `src/videos/video.constants.ts`:
    - `VIDEO_STATUSES` (`draft`, `processing`, `ready`, `error`) e o tipo `VideoStatus`;
-   - `VIDEO_ERROR_REASONS` (`UNSUPPORTED_FORMAT`, `NO_VIDEO_STREAM`, `CORRUPT_FILE`, `UPLOAD_SIZE_MISMATCH`, `PROCESSING_FAILED`);
-   - `DETERMINISTIC_ERROR_REASONS`, com todos os motivos exceto `PROCESSING_FAILED`.
+   - `VIDEO_ERROR_REASONS` (`UNSUPPORTED_FORMAT`, `NO_VIDEO_STREAM`, `CORRUPT_FILE`, `UPLOAD_SIZE_MISMATCH`, `PROCESSING_FAILED`, `UNKNOWN_PROCESSING_ERROR`);
+   - `DETERMINISTIC_ERROR_REASONS`, com todos os motivos exceto `PROCESSING_FAILED` e `UNKNOWN_PROCESSING_ERROR`.
 
    Fonte: `phase-03-videos/TD-10`, `phase-03-videos/TD-15`.
 2. Criar `src/videos/entities/video.entity.ts` (`@Entity('videos')`) com cada campo de `### Data Model → Video`:
@@ -312,7 +312,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 3. Criar `src/video-processing/format-allowlist.ts` — `assertAllowed(metadata, contentType)`. Aceita MP4 (`format_name` contém `mp4`) com `h264` e áudio `aac`/`mp3`, ou WebM (`webm`) com `vp8`/`vp9` e áudio `opus`/`vorbis`; áudio opcional. Qualquer outra combinação, ou contêiner diferente do `content_type` declarado → `UNSUPPORTED_FORMAT` (per `phase-03-videos/TD-15`).
 4. Criar `src/video-processing/processing-failure.ts` com:
    - `VideoProcessingFailure` (`reason`, `deterministic`);
-   - `classifyFfmpegError(error)`: `stderr` com "Invalid data found when processing input" ou "moov atom not found" → `CORRUPT_FILE`, determinística; erro HTTP/rede, timeout ou qualquer caso não reconhecido → transitória.
+   - `classifyFfmpegError(error)`: `stderr` com "Invalid data found when processing input" ou "moov atom not found" → `CORRUPT_FILE`, determinística; erro HTTP/rede ou timeout reconhecido → transitória com motivo `PROCESSING_FAILED`; qualquer caso não reconhecido → transitória com motivo `UNKNOWN_PROCESSING_ERROR`.
 
    Fonte: `phase-03-videos/TD-10` (i).
 5. Criar `src/video-processing/media-probe.service.ts`:
@@ -327,7 +327,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 |----------|-------|-----------|
 | `parseProbe` | Unit (fixtures JSON): paisagem; retrato com rotação 90 → `width < height`; sem áudio → `audio_codec` nulo; só capa (`attached_pic`) → `NO_VIDEO_STREAM`; duração ausente → `CORRUPT_FILE` | `src/video-processing/probe-parser.spec.ts` |
 | `assertAllowed` | Unit: as combinações aceitas; HEVC, AV1 e MOV recusados; WebM declarado como `video/mp4` recusado | `src/video-processing/format-allowlist.spec.ts` |
-| `classifyFfmpegError` | Unit: dado inválido → determinística; HTTP 5xx, conexão recusada e timeout → transitória | `src/video-processing/processing-failure.spec.ts` |
+| `classifyFfmpegError` | Unit: dado inválido → determinística `CORRUPT_FILE`; HTTP 5xx, conexão recusada e timeout → transitória `PROCESSING_FAILED`; `stderr` desconhecido → transitória `UNKNOWN_PROCESSING_ERROR` | `src/video-processing/processing-failure.spec.ts` |
 | `MediaProbeService` | Integration (ffmpeg real + MinIO): clipes curtos gerados no setup com `ffmpeg -f lavfi` (MP4 H.264/AAC, WebM VP9/Opus, MP4 retrato rotacionado), lidos por URL pré-assinada → metadados corretos; `extractFrame` devolve bytes JPEG (`FF D8`); bytes aleatórios → erro classificado `CORRUPT_FILE` | `src/video-processing/media-probe.service.integration-spec.ts` |
 
 **Dependencies:** SI-03.1 (ffmpeg no container), SI-03.2 (URLs pré-assinadas para o teste de integração)
@@ -371,7 +371,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 
 | Artifact | Layer | Test file |
 |----------|-------|-----------|
-| `VideoProcessingService` | Unit (runner e storage mockados na fronteira): linha que não está em `processing` → sem efeitos; update com 0 linhas → thumbnail apagada; `markFailed` determinístico apaga o original e `PROCESSING_FAILED` mantém | `src/video-processing/video-processing.service.spec.ts` |
+| `VideoProcessingService` | Unit (runner e storage mockados na fronteira): linha que não está em `processing` → sem efeitos; update com 0 linhas → thumbnail apagada; `markFailed` determinístico apaga o original e `PROCESSING_FAILED`/`UNKNOWN_PROCESSING_ERROR` mantêm | `src/video-processing/video-processing.service.spec.ts` |
 | `VideoProcessingService` | Integration (DB + MinIO + ffmpeg real): MP4 válido → `ready` com os 9 metadados e objeto `thumbnail.jpg` no bucket `thumbnails`; vídeo apagado durante o processamento → nenhuma thumbnail sobra; `markFailed('UNSUPPORTED_FORMAT')` → `error` e original removido | `src/video-processing/video-processing.service.integration-spec.ts` |
 | `VideoProcessingModule` | Unit: compilação do módulo | `src/video-processing/video-processing.module.spec.ts` |
 
@@ -383,7 +383,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 - Processar um vídeo que já está `ready` não altera a linha nem o storage
 - Se o vídeo for apagado (`deleted_at`) antes do update final, a linha não vira `ready` e não fica thumbnail no bucket
 - `markFailed` com `UNSUPPORTED_FORMAT` deixa `status = 'error'`, `error_reason = 'UNSUPPORTED_FORMAT'`, `storage_key` nulo e o original ausente do bucket `videos`
-- `markFailed` com `PROCESSING_FAILED` deixa `status = 'error'` e mantém o original e o `storage_key`
+- `markFailed` com `PROCESSING_FAILED` ou `UNKNOWN_PROCESSING_ERROR` deixa `status = 'error'` e mantém o original e o `storage_key`
 
 ---
 
@@ -405,7 +405,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
    - chama `VideoProcessingService.process`;
    - captura só para classificar e sempre relança;
    - `VideoProcessingFailure` determinística → `markFailed(reason)` e `UnrecoverableError(reason)`;
-   - transitória na última tentativa (`attemptsMade + 1 >= attempts`) → `markFailed('PROCESSING_FAILED')` e relança;
+   - transitória na última tentativa (`attemptsMade + 1 >= attempts`) → `markFailed` com o motivo da classificação (`PROCESSING_FAILED` ou `UNKNOWN_PROCESSING_ERROR`) e relança;
    - nome de job desconhecido → `UnrecoverableError`.
 
    Fonte: `phase-03-videos/TD-10` (i)–(ii).
@@ -416,7 +416,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 
 | Artifact | Layer | Test file |
 |----------|-------|-----------|
-| `VideoJobsProcessor` | Unit (serviço mockado na fronteira): falha determinística → `markFailed` com o motivo e `UnrecoverableError`; falha transitória antes da última tentativa → relança sem `markFailed`; na última → `markFailed('PROCESSING_FAILED')` e relança; o listener `failed` não lança | `src/worker/video-jobs.processor.spec.ts` |
+| `VideoJobsProcessor` | Unit (serviço mockado na fronteira): falha determinística → `markFailed` com o motivo e `UnrecoverableError`; falha transitória antes da última tentativa → relança sem `markFailed`; na última → `markFailed` com `PROCESSING_FAILED` (rede/timeout) ou `UNKNOWN_PROCESSING_ERROR` (não reconhecida) e relança; o listener `failed` não lança | `src/worker/video-jobs.processor.spec.ts` |
 | `WorkerModule` | Unit: compilação do módulo | `src/worker/worker.module.spec.ts` |
 | Pipeline do worker | Integration (DB + MinIO + Redis + ffmpeg): sobe o `WorkerModule` no processo de teste, enfileira `process-video` de um vídeo com MP4 válido e aguarda via `QueueEvents` (sem `sleep`) → `ready`; com bytes aleatórios → `error`/`CORRUPT_FILE` com uma única tentativa | `src/worker/video-pipeline.integration-spec.ts` |
 
@@ -427,7 +427,8 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 - `docker compose up -d` sobe `nestjs-worker`, que conecta no Redis e no Postgres sem expor porta HTTP
 - Com o worker rodando, um vídeo cujo upload foi completado chega a `ready` sem nenhuma outra ação
 - Um arquivo corrompido termina em `error` com `error_reason = 'CORRUPT_FILE'` depois de uma única tentativa
-- Uma falha transitória persistente termina em `error` com `error_reason = 'PROCESSING_FAILED'` depois de 3 tentativas, com o original preservado
+- Uma falha de rede ou timeout persistente termina em `error` com `error_reason = 'PROCESSING_FAILED'` depois de 3 tentativas, com o original preservado
+- Uma falha não reconhecida do FFmpeg termina em `error` com `error_reason = 'UNKNOWN_PROCESSING_ERROR'` depois de 3 tentativas, com o original preservado
 - Cada falha terminal gera uma linha de log com o id do vídeo e o motivo, e o worker continua consumindo os jobs seguintes
 
 ---
@@ -628,7 +629,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 
 **Technical actions:**
 
-1. Criar `src/video-maintenance/video-reconciliation.service.ts`, `run(now)`, com as 4 passadas de `### Events/Messages → reconcile-videos`. Os limites vêm do namespace `video` (24 h, 30 min, 7 dias) e são medidos sobre `status_changed_at`/`deleted_at`:
+1. Criar `src/video-maintenance/video-reconciliation.service.ts`, `run(now)`, com as 4 passadas de `### Events/Messages → reconcile-videos`. Os limites vêm do namespace `video` (`VIDEO_ORPHAN_DRAFT_HOURS` 24 h, `VIDEO_STUCK_PROCESSING_MINUTES` 30 min, `VIDEO_STUCK_CLEANUP_MINUTES` 30 min, `VIDEO_FAILED_ORIGINAL_RETENTION_DAYS` 7 dias) e são medidos sobre `status_changed_at`/`deleted_at`:
    - (1) rascunhos órfãos → `abortMultipartUpload` e apagar a linha;
    - (2) `processing` preso → `requeue('process-video', …)`;
    - (3) originais em `error` → apagar e gravar `storage_key = null`;
@@ -652,7 +653,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 
 - Um `draft` sem `complete` há mais de 24 h é removido pela varredura e o multipart dele é abortado; um `draft` de 23 h continua intacto
 - Um vídeo em `processing` há mais de 30 min sem job na fila volta a ter um job `process-video` e termina `ready` com o worker rodando
-- O original de um vídeo em `error` por motivo determinístico é removido e `storage_key` fica nulo; o de um `PROCESSING_FAILED` só é removido depois de 7 dias
+- O original de um vídeo em `error` por motivo determinístico é removido e `storage_key` fica nulo; o de um `PROCESSING_FAILED` ou `UNKNOWN_PROCESSING_ERROR` só é removido depois de 7 dias
 - Um vídeo excluído há mais de 30 min, ainda com linha e sem job de limpeza, ganha um novo `cleanup-video`
 - Reiniciar o worker mantém um único agendamento `reconcile-videos`
 
@@ -946,7 +947,8 @@ Persisted on the row and exposed by `GET /videos/:public_id/status`; never retur
 | NO_VIDEO_STREAM | deterministic | `ffprobe` finds no video stream (cover art attached as a picture does not count) | Deleted immediately |
 | CORRUPT_FILE | deterministic | `ffprobe` cannot parse the input, the duration is missing or ≤ 0, or no frame can be extracted for the thumbnail | Deleted immediately |
 | UPLOAD_SIZE_MISMATCH | deterministic | Set by the API at upload complete (see above) | Deleted immediately |
-| PROCESSING_FAILED | transient, retries exhausted | Storage 5xx, network error or timeout persisting through every attempt | Kept 7 days, then deleted by the sweep |
+| PROCESSING_FAILED | transient, retries exhausted | A recognized storage 5xx, network error or timeout persisting through every attempt | Kept 7 days, then deleted by the sweep |
+| UNKNOWN_PROCESSING_ERROR | transient, retries exhausted | An `ffprobe`/`ffmpeg` failure the classifier does not recognize, persisting through every attempt; the `stderr` in the worker log tells what happened | Kept 7 days, then deleted by the sweep |
 
 ### Events/Messages
 
@@ -973,7 +975,7 @@ All jobs go through a single BullMQ queue named `videos` on the Compose `redis` 
 
 **Failure handling (phase-03-videos/TD-10 (i)–(ii)):** the processing service never swallows errors. The processor catches only to classify, then rethrows:
 - **Deterministic** (`UNSUPPORTED_FORMAT`, `NO_VIDEO_STREAM`, `CORRUPT_FILE`): move to `error` with the reason, delete the original and set `storage_key = null`, then throw `UnrecoverableError`, so BullMQ skips the remaining attempts. If deleting the original fails, the failure is logged and the sweep retries it.
-- **Transient** (anything else, including unclassified `ffprobe`/`ffmpeg` failures, since keeping the original is the safe default): rethrow so BullMQ retries. On the last attempt (`attemptsMade + 1 >= attempts`), first move to `error` with `PROCESSING_FAILED`; the original is kept.
+- **Transient** (recognized network/storage errors and timeouts → `PROCESSING_FAILED`; unrecognized `ffprobe`/`ffmpeg` failures → `UNKNOWN_PROCESSING_ERROR`, since keeping the original is the safe default): rethrow so BullMQ retries. On the last attempt (`attemptsMade + 1 >= attempts`), first move to `error` with that reason; the original is kept.
 - The terminal-failure listener (the worker's `failed` event) logs the video id, the reason and the `ffprobe`/`ffmpeg` stderr, and never rethrows.
 
 **Delivery semantics:** at-least-once; the consumer is idempotent through the status guard in step 1 and the conditional update in step 5 (per phase-03-videos/TD-01).
@@ -1007,7 +1009,7 @@ All jobs go through a single BullMQ queue named `videos` on the Compose `redis` 
 1. **Orphan drafts:** `status = 'draft'` and `status_changed_at` older than 24 h → `AbortMultipartUpload`, then delete the row.
 2. **Stranded processing:** `status = 'processing'`, `status_changed_at` older than 30 min, and no waiting, delayed or active job with `jobId` = video id → remove the terminal job with that id, if any, and add `process-video` again.
 3. **Original retention:** `status = 'error'`, `storage_key` not null, and either a deterministic `error_reason` or `status_changed_at` older than 7 days → delete the original and set `storage_key = null`.
-4. **Stalled deletes:** `deleted_at` older than 30 min, row still present, and no pending `cleanup-<videoId>` job → remove the terminal job, if any, and add `cleanup-video` again.
+4. **Stalled deletes:** `deleted_at` older than 30 min (`VIDEO_STUCK_CLEANUP_MINUTES`, its own variable), row still present, and no pending `cleanup-<videoId>` job → remove the terminal job, if any, and add `cleanup-video` again.
 
 **Delivery semantics:** best-effort periodic; a missed run is covered by the next one.
 
