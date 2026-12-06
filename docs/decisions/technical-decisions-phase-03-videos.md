@@ -1,0 +1,481 @@
+---
+scope_type: phase
+related_phases: [3]
+status: pending
+date: 2026-12-06
+scope_description: "Backend foundation for video upload and processing: queue technology, 10GB upload strategy, upload-completion handoff, video worker topology and FFmpeg access, metadata/thumbnail extraction, streaming and download delivery, unique public URL identifier, video status lifecycle and failure semantics, and object storage organization/client."
+---
+
+# Technical Decisions — Phase 03: Upload e Processamento de Vídeos
+
+_Subprojects in scope:_
+
+- `nestjs-project/` — backend that delivers the whole phase: `videos/` module, `videos` table linked to the channel, object storage service, queue producer, the FFmpeg video worker, and the new Compose services (object storage, queue, worker).
+- `next-frontend/` — out of scope by the phase contract: the video interface is explicitly deferred (`docs/desafio.txt`: "Há um frontend no repositório, mas a interface de vídeo não faz parte do escopo desta fase"). No open decision in this document. TD-02 is marked `Cross-layer` because the upload handshake is a client↔server contract that a later phase's frontend must implement, not because frontend code ships here.
+
+---
+
+## Constraints (not open decisions)
+
+These are fixed inputs to the research, recorded so the planning stage can trace them. They are **not** TDs and carry no pending decision.
+
+1. **Object storage is given, not chosen.** `docs/project-plan.md` and `docs/diagrams/software-arch.mermaid` already name `S3 or MinIO`. MinIO runs locally in Docker; S3 is the production swap. What is open is *how* to use it — TD-11, TD-12, TD-13.
+2. **Streaming reads directly from storage.** The C4 container diagram declares `Rel(frontend, storage, "Streams", "HTTPS")`. The API is not in the byte path for playback. This constrains TD-07.
+3. **Authorization model (decided by the project owner, YouTube model).** Watching is anonymous; producing and downloading require authentication.
+
+   | Endpoint | Access | Note |
+   |---|---|---|
+   | `POST /videos`, part-URL issuance, `POST .../upload/complete`, `DELETE /videos/:id` | Authenticated + channel owner | A video owned by someone else yields 404, never 403 — existence is not leaked |
+   | `GET /videos/:public_id/status` | Authenticated + owner | Polling endpoint; needs an elevated `@Throttle` |
+   | `GET /videos/:public_id` (metadata) | `@Public()` | Only `ready`; every other status yields 404 |
+   | `GET /videos/:public_id/stream` | `@Public()` | Watching is anonymous |
+   | `GET /videos/:public_id/download` | Authenticated | Short TTL + `attachment` disposition |
+
+   **Property to record, not a bug:** with streaming served directly from storage, a presigned URL is a *capability URL* — whoever holds it can read, for the duration of the TTL. "Download requires login" is therefore a product gate at URL-issuance time (JWT + short TTL + `attachment`), not a cryptographic boundary over the bytes: the same content is already publicly readable via streaming. Stating this explicitly prevents a reviewer from reading it as an authorization defect.
+4. **Inherited global throttler.** `src/auth/auth.module.ts:29` registers `ThrottlerModule.forRoot([{ ttl: 60000, limit: 10 }])` with `ThrottlerGuard` as a global `APP_GUARD`. Every new endpoint inherits 10 req/min. Status polling, part-URL pagination and streaming all exceed it, so per-route `@Throttle`/`@SkipThrottle()` overrides are a requirement of the phase, not an optimization.
+5. **Resumability is a requirement.** `docs/project-plan.md` §4 Pontos de Atenção: the 10GB upload must "permita retomar em caso de falha de conexão". `docs/desafio.txt` omits this; the project plan does not. It is treated as binding and constrains TD-02 independently of file size.
+6. **Inherited decisions not reopened.** `phase-01-configuracao-base/TD-01..TD-04` (ConfigModule, Joi env validation, `registerAs` namespaces), `phase-02-auth/TD-06..TD-08` (class-validator, DomainException filter, @nestjs/throttler), `openapi-docs-nestjs/TD-01..TD-03` (Swagger plugin + exported spec).
+
+---
+
+## TD-01: Queue Technology
+
+**Scope:** Backend
+
+**Capability:** Serviço de processamento em segundo plano (filas)
+
+**Context:** The C4 diagram leaves the queue container as `"TBD"` — this is the phase's one genuinely open stack decision. The queue carries a single job type (`process-video`) from the API to a separate worker container. Four criteria decide it: (i) the acceptance list requires "fila ... subindo via docker compose", so the choice has a *visible infrastructure* consequence; (ii) the e2e suite must be able to await asynchronous completion without `sleep`, which needs a deterministic completion signal; (iii) retry with backoff and a destination for exhausted failures (DLQ) should be first-class, not hand-built; (iv) the queue's own schema must coexist with the project's TypeORM migration history.
+
+**Options:**
+
+### Option A: BullMQ + Redis (via `@nestjs/bullmq`)
+- Redis-backed queue. `@nestjs/bullmq@12.0.2` peer-supports `@nestjs/core ^11.0.0` (verified against the installed NestJS 11), paired with `bullmq@6.x`. `attempts` + `backoff` are per-job options; `jobId` doubles as a dedup key (adding an existing id is a no-op); failed jobs stay in the `failed` set, which *is* the DLQ.
+- **Pros:** Native Nest module — DI, `@Processor`/`WorkerHost`, `@OnWorkerEvent`. Puts a real `redis` service in Compose. `job.waitUntilFinished(queueEvents)` resolves the instant the job ends and **rejects with the job's own error**, giving both a non-flaky positive and negative e2e test. The `prefix` option isolates the test queue namespace so the long-running worker container cannot steal the test's job.
+- **Cons:** Adds Redis — a second datastore to operate for one job type. The job lives outside Postgres, so enqueue cannot share the transaction that writes the video row: a crash between commit and enqueue loses the job, requiring a reconciliation sweep to close the window.
+
+### Option B: pg-boss (PostgreSQL-backed)
+- Uses the existing PostgreSQL 17 as the queue substrate. `pg-boss@12.41.0` requires Node `>=22.12.0` (the container runs 25.6.0). `createQueue(name, { retryLimit, retryDelay, retryBackoff, deadLetter })` provides retry with exponential backoff and a genuine named dead-letter queue; workers consume via `boss.work(name, opts, handler)`.
+- **Pros:** Zero new infrastructure. Enqueue can run inside the same transaction as the video-row write, eliminating the lost-job window entirely. The `deadLetter` queue is an explicit named queue rather than a retained failure set.
+- **Cons:** **Adds no queue service to Compose** — "object storage, fila e worker subindo via docker compose" would have to be argued rather than demonstrated, which is a direct scoring risk against the single evaluation list. Creates and migrates its own `pgboss` schema outside TypeORM, colliding with the `MANAGED_TABLES` convention in `src/database/migrations.integration-spec.ts`. Completion is discovered by polling (`pollingIntervalSeconds`), so e2e waits are interval-bound. Not a Nest module — provider and lifecycle wiring are hand-written.
+
+### Option C: RabbitMQ + `@nestjs/microservices`
+- Dedicated broker. On NestJS 11 the compatible line is `@nestjs/microservices@11.2.5` (12.x requires Nest 12) plus `amqplib`; the worker runs as a Nest microservice consumer.
+- **Pros:** Purpose-built broker with an unambiguous Compose service and a management UI. Mature retry/dead-letter semantics via exchange topology.
+- **Cons:** Heaviest operational footprint for a single job type. Retry/backoff is not a job option — it requires hand-modelling dead-letter exchanges plus TTL queues, materially more configuration than either alternative. No per-job completion primitive comparable to `waitUntilFinished`, so deterministic e2e waiting needs extra plumbing. Pins `@nestjs/microservices` to the 11.x line, adding a version ceiling the rest of the project does not have.
+
+**Recommendation:** **Option A (BullMQ + Redis via `@nestjs/bullmq`)** — it is the only option satisfying all four criteria simultaneously: a visible `redis` service in Compose, an event-driven completion signal that makes the asynchronous e2e deterministic without sleeps, native Nest DI integration, and retry/backoff/dedup as plain job options. pg-boss is the stronger answer on transactional integrity, and that advantage is real — but it would leave the Compose criterion to argument and fork queue tables away from TypeORM's migration history. The lost-job window Redis introduces is closed deliberately by the reconciliation sweep in TD-10 rather than left open.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-02: 10GB Upload Strategy
+
+**Scope:** Cross-layer
+
+**Capability:** Upload de vídeos com suporte a arquivos de até 10GB sem impacto na performance
+
+**Context:** The phase's headline requirement, and the one with an explicit automatic-failure clause attached: passing the 10GB file through the API in a way that blocks the system fails the challenge outright. Two hard constraints bound the solution space. First, arithmetic: S3/MinIO `PutObject` has a 5 GiB per-request ceiling (the SDK surfaces `EntityTooLarge` and directs callers to the multipart API for anything larger), so a single request cannot carry 10 GiB regardless of transport. Second, Constraint 5 above: the upload must be resumable after a connection failure. The decision is cross-layer because the chosen handshake is the contract any client — including the Phase 04+ frontend — must implement.
+
+**Options:**
+
+### Option A: Presigned multipart upload (client → storage, direct)
+- `POST /videos` opens a multipart upload, persists the draft row, and returns presigned `UploadPart` URLs. The client `PUT`s each part straight to storage and keeps the `{partNumber, etag}` pairs; `POST /videos/:id/upload/complete` sends the list and the API calls `CompleteMultipartUpload`. Part numbers run 1–10,000 with a 5 MiB minimum (last part exempt), so 10 GiB at 64 MiB parts is 160 parts — two orders of magnitude inside the limit.
+- **Pros:** The API never touches video bytes — the requirement is satisfied structurally, not by tuning. Natively resumable: the client re-sends only the parts it lacks. Parallelizable. Expired part URLs can be re-issued from a paginated endpoint, so a slow 10 GiB transfer survives more than one signature window.
+- **Cons:** The most moving parts of any option — part planning, etag bookkeeping, a completion call, and abort-on-failure cleanup (an unfinished multipart otherwise lingers in storage indefinitely). Browser clients need bucket CORS configured to expose the `ETag` response header, or the SDK cannot read part etags.
+
+### Option B: Single presigned `PUT`
+- `POST /videos` returns one presigned `PutObject` URL; the client uploads the whole file in one request directly to storage.
+- **Pros:** By far the simplest contract — one URL, one request, no bookkeeping. The API is still out of the byte path.
+- **Cons:** **Arithmetically impossible for the stated requirement** — `PutObject` caps at 5 GiB, half the target. Independently disqualified by Constraint 5: a single `PUT` is not resumable, so a dropped connection at 9 GiB restarts from zero.
+
+### Option C: tus resumable protocol (`@tus/server`)
+- An open resumable-upload protocol. A tus server terminates the upload (as a sidecar container or mounted into the Nest process) and relays the assembled object into storage.
+- **Pros:** Resumability is the protocol's entire purpose, with mature client libraries. Offset negotiation is standardized rather than hand-rolled.
+- **Cons:** Brings the bytes back into a process the project owns. Mounted into Nest it reintroduces exactly the API-in-the-byte-path problem; as a sidecar it is a second upload service outside the Nest module/DI model, duplicating auth and ownership checks. Either way it adds a protocol and a dependency to replace capability the storage already provides natively.
+
+### Option D: Proxy through the API (`multipart/form-data` via Multer/Busboy)
+- The client posts the file to a Nest endpoint; the API streams it onward to storage.
+- **Pros:** Conventional, trivially understood, single endpoint.
+- **Cons:** **Named as automatic failure** in `docs/desafio.txt` ("Passar o arquivo de 10GB pela API de forma que trave o sistema"). Occupies an API worker and its memory/disk for the duration of a multi-hour transfer, and is not resumable. Listed only to document that it was considered and rejected on the record.
+
+**Recommendation:** **Option A (presigned multipart)** — it is the only option that is simultaneously within the 5 GiB-per-request limit, resumable per Constraint 5, and structurally outside the API's byte path. Its cost is real bookkeeping complexity, which is why TD-03 (completion signal) and TD-10 (orphan cleanup) exist as separate decisions rather than being folded in. Option B is eliminated by arithmetic, not preference; Option D by the challenge contract.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-03: How the API Learns the Upload Finished
+
+**Scope:** Backend
+
+**Capability:** Transversal — covers: `Upload de vídeos com suporte a arquivos de até 10GB sem impacto na performance`, `Processamento automático do vídeo após upload (extração de duração e metadados)`
+
+**Context:** Under TD-02 Option A the API hands off the byte transfer and stops observing it. Something must bring control back so processing can start "automatically after upload". This is the seam between the two capabilities and it determines whether the e2e suite can observe the transition deterministically.
+
+**Options:**
+
+### Option A: Client calls `POST /videos/:public_id/upload/complete`
+- The client submits its `{partNumber, etag}` list. The API verifies ownership, calls `CompleteMultipartUpload`, issues a `headObject` to read the **real** byte size (the size declared at init is client-supplied and untrusted), flips the status to `processing`, and publishes the job.
+- **Pros:** Deterministic and synchronous — the API controls the exact moment of transition, which makes both the status transition and the enqueue directly observable in tests. Falls out of the protocol anyway: only the API holds credentials for `CompleteMultipartUpload`, so this call must exist regardless. Natural place for the idempotency gate (already `processing`/`ready` ⇒ 202 without re-enqueueing).
+- **Cons:** Depends on a cooperative client. A client that uploads every part and then vanishes leaves a draft row plus an unfinished multipart — a gap that must be closed elsewhere (TD-10).
+
+### Option B: Storage bucket notification (MinIO webhook → API)
+- MinIO is configured to POST an event to the API when an object is created under the videos prefix; the handler flips status and enqueues.
+- **Pros:** Does not rely on the client to report anything — the storage system itself is the source of truth that bytes landed.
+- **Cons:** **Structurally redundant here:** with presigned *multipart*, no object exists until `CompleteMultipartUpload` runs, and only the API can run it — so the notification can only fire *after* the API already knows. It also makes the e2e suite dependent on MinIO's event-delivery timing, reintroducing the nondeterminism Option A removes, and adds webhook configuration plus an unauthenticated inbound endpoint to secure.
+
+### Option C: Polling / reconciliation only
+- No completion call. A scheduled sweep lists in-flight multipart uploads and promotes any that look complete.
+- **Pros:** Immune to client misbehaviour; no extra endpoint.
+- **Cons:** Still cannot finalize without the part/etag list, which only the client holds. Introduces latency bounded by the sweep interval between "upload done" and "processing started", degrading the user-visible promise of automatic processing. Valuable as a *safety net* (and retained as such in TD-10) but insufficient as the primary mechanism.
+
+**Recommendation:** **Option A (explicit `complete` call)**, with Option C retained as a reconciliation net rather than an alternative. The protocol forces the API to own finalization, so the endpoint exists either way; making it the official signal costs nothing and buys a deterministic transition that the e2e suite can assert on. Option B is redundant by construction under presigned multipart and would trade determinism for nothing.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-04: Worker Topology and FFmpeg Availability
+
+**Scope:** Backend
+
+**Capability:** Serviço de processamento em segundo plano (filas)
+
+**Context:** The C4 diagram places the video worker in its own container (`Container(worker, "Video Worker", "FFmpeg", ...)`) and the acceptance list requires it to come up via `docker compose`. Where the worker's *code* lives is a separate question from the fact that it runs as its own process. FFmpeg availability rides along: `Dockerfile.dev` currently installs only `procps` and `curl` (verified: `ffmpeg` is absent from the running container; the Debian 12 apt candidate is `7:5.1.9-0+deb12u1`). Because the whole test suite runs through `docker compose exec nestjs-api`, the FFmpeg binaries must exist in the API image too, not only in the worker's.
+
+**Options:**
+
+### Option A: Separate entrypoint inside `nestjs-project`
+- `src/worker.main.ts` bootstraps via `NestFactory.createApplicationContext()` with a worker-specific module; a `video-worker` Compose service runs the same image with a different command. FFmpeg is installed by `apt` in `Dockerfile.dev` (before the `USER node` switch), so both services get the binaries from one image.
+- **Pros:** Separate process and separate container — the diagram and the acceptance criterion are satisfied — while reusing TypeORM config, entities, env validation, domain exceptions and the existing test harness. One image to build, one dependency tree, one lint/tsc pass. Matches the challenge's "continuidade, não retrabalho" guidance.
+- **Cons:** Worker and API share a dependency tree, so the worker image carries HTTP-layer packages it never uses. Scaling the worker independently means scaling the same image.
+
+### Option B: Top-level `video-worker/` subproject
+- A standalone Node project with its own `package.json`, `Dockerfile`, and TypeScript config.
+- **Pros:** Minimal worker image; fully independent dependency and release lifecycle; clean conceptual separation.
+- **Cons:** Duplicates entity definitions, TypeORM data source, env validation and test infrastructure — or requires extracting a shared package, which is a monorepo-tooling project of its own. A third subproject also multiplies the Definition of Done surface (another `tsc`, another lint, another suite) for one job handler.
+
+### Option C: Nest monorepo mode (`apps/api`, `apps/worker`, `libs/`)
+- Convert `nestjs-project` to Nest's monorepo layout with shared `libs/`.
+- **Pros:** First-class framework support for exactly this shape; genuinely shared code without duplication; independent build targets.
+- **Cons:** Restructures the entire existing project — every path, the Jest roots, the TypeORM CLI data-source path, both Dockerfiles and the Compose mounts — as a side effect of adding one worker. That is a refactor of Phases 01–02 inside a Phase 03 feature branch, which the project's Scope Limits rule forbids.
+
+**Recommendation:** **Option A (separate entrypoint, same subproject)** — it delivers the two properties that are actually required (own process, own Compose service) at the lowest cost, and reuses the TypeORM/config/test foundation the earlier phases built. Option C is the better long-term structure but its blast radius makes it a dedicated refactoring task, not a line item in this phase. FFmpeg via `apt` in the shared `Dockerfile.dev` is recommended in all three options, since the test runner lives in the API container — which also means `library-refs.md` must pin the observed apt version (`ffmpeg -version` output), not only npm packages.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-05: How the Worker Reads Video Bytes for Analysis
+
+**Scope:** Backend
+
+**Capability:** Processamento automático do vídeo após upload (extração de duração e metadados)
+
+**Context:** This is the phase's most consequential efficiency decision and the one most easily got wrong. The object is up to 10 GiB and lives in storage, while the worker needs only container headers (duration, dimensions, codecs) plus a single frame. How the worker reaches those bytes decides whether processing a 10 GiB upload costs seconds or a full 10 GiB transfer plus 10 GiB of local disk.
+
+**Options:**
+
+### Option A: Run `ffprobe`/`ffmpeg` directly against a presigned HTTP URL
+- The worker signs a short-lived internal GET URL and passes it as the input to `ffprobe`. FFmpeg's native `http` protocol is range-capable and tunable: `seekable` (default `-1`, autodetect), `offset`/`end_offset`, `request_size`, `short_seek_size`, `multiple_requests`, and `reconnect_on_http_error` for transient 5xx. For a faststart MP4 the `moov` atom sits at the head, so probing reads a few MB; for `moov`-at-tail files FFmpeg seeks via a ranged request and still reads only the header region.
+- **Pros:** Bytes read are proportional to what is needed, not to file size — the property that makes 10 GiB tractable. No local disk footprint, so the worker container needs no large volume. Retry/reconnect behaviour is configurable at the protocol level.
+- **Cons:** Correctness now depends on the storage endpoint honouring Range requests (MinIO and S3 both do) and on the presigned URL outliving the operation. Pathological inputs with headers scattered across the file can trigger many small ranged requests, which `request_size`/`short_seek_size` exist to bound.
+
+### Option B: Download the whole object to local disk first
+- `GetObject` the full file to a temp path, run `ffprobe`/`ffmpeg` locally, then delete it.
+- **Pros:** Simplest mental model; FFmpeg gets a fully seekable local file with no protocol subtleties; no signed-URL lifetime concerns.
+- **Cons:** Moves 10 GiB over the network and requires 10 GiB of scratch disk per concurrent job to read a few megabytes of headers. Processing time scales with file size instead of with work done, and concurrency becomes disk-bound. This is the behaviour the phase's performance requirement exists to avoid.
+
+### Option C: Stream the object into FFmpeg's stdin (`pipe:`)
+- Pipe a `GetObject` body straight into `ffmpeg -i pipe:0`.
+- **Pros:** No temp file, and bytes flow as they arrive.
+- **Cons:** **A pipe is not seekable.** `moov`-at-tail MP4s cannot be probed at all, and `-ss` seeking for thumbnail extraction cannot work without decoding forward from the start — which for a 10 GiB file means streaming the whole object anyway. Trades Option B's disk cost for the same network cost plus a correctness hole.
+
+**Recommendation:** **Option A (probe over a presigned HTTP URL)** — it is the only option whose cost is proportional to the work rather than to the file, and FFmpeg's HTTP protocol supports it as a first-class, tunable path rather than a trick. The dependency on Range support is satisfied by both MinIO and S3. Option C must be rejected on correctness, not just performance: seeking is required by both the probe and the thumbnail step.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-06: FFmpeg Invocation Layer
+
+**Scope:** Backend
+
+**Capability:** Transversal — covers: `Processamento automático do vídeo após upload (extração de duração e metadados)`, `Geração automática de thumbnail a partir de um frame do vídeo`
+
+**Context:** FFmpeg is a system binary, not a library. Two calls are needed: `ffprobe` for metadata (JSON output) and `ffmpeg -ss <t> -frames:v 1` for a single thumbnail frame. How the Node process invokes them affects testability, the dependency footprint, and whether the pinned FFmpeg version is under the project's control.
+
+**Options:**
+
+### Option A: `child_process.execFile` behind an injectable runner
+- A thin `FfmpegRunner` provider wraps `execFile` with an argv array; the metadata parser is a pure function over `ffprobe`'s JSON. The thumbnail JPEG is written to `pipe:1` and collected into a Buffer, avoiding a temp file.
+- **Pros:** No dependency added. `execFile` with an argv array passes no shell, so a filename or URL cannot be interpreted as a command. Injectable runner keeps the parser unit-testable while integration tests exercise the real binary. Full access to every flag, including the `http` protocol options TD-05 depends on.
+- **Cons:** Argument construction and error-output parsing are hand-written. Exit codes and stderr must be classified into domain errors by project code.
+
+### Option B: `fluent-ffmpeg`
+- A fluent JS wrapper (`ffmpeg(input).screenshots(...)`, `ffmpeg.ffprobe(...)`) over the same binaries.
+- **Pros:** Ergonomic chainable API; `ffprobe` metadata arrives pre-parsed; well-known recipes for thumbnail extraction.
+- **Cons:** **Formally deprecated on npm** — the registry returns "Package no longer supported" for `fluent-ffmpeg@2.1.3`, the latest release. Taking a deprecated package as a load-bearing dependency for the phase's core processing path is not defensible when the alternative is a ~30-line wrapper over a stdlib call. Also abstracts away protocol-level input options that TD-05 needs to reach.
+
+### Option C: `ffmpeg-static` (npm-provided binaries)
+- Install the FFmpeg binary as an npm package instead of via apt.
+- **Pros:** Version pinned in `package.json` alongside everything else; no Dockerfile change; identical binary across machines.
+- **Cons:** Ships `ffmpeg` only — `ffprobe` requires the separate `ffprobe-static` package, so metadata extraction needs a second dependency. Adds a large platform-specific binary to `node_modules` on every install, including in the API image. Does not remove the need for apt-level reasoning, since the binary's own codec build is fixed by the package author rather than the distribution.
+
+**Recommendation:** **Option A (`execFile` behind an injectable runner)** — Option B's deprecation is decisive for a path this central, and Option A's cost is a small wrapper that in exchange yields no new dependency, shell-injection safety by construction, a cleanly unit-testable pure parser, and direct access to the FFmpeg HTTP options TD-05 relies on. The apt-installed version from TD-04 must then be recorded in `library-refs.md` as a system dependency, since it is no longer visible in `package.json`.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-07: Streaming Delivery
+
+**Scope:** Backend
+
+**Capability:** Reprodução via streaming (sem necessidade de download completo)
+
+**Context:** Playback must start without downloading the whole file, and watching is anonymous (Constraint 3). Constraint 2 is the binding input: the C4 diagram declares `Rel(frontend, storage, "Streams", "HTTPS")`, placing the API outside the playback byte path. There is a documentation tension worth recording: `docs/desafio.txt` illustrates the requirement as "ex.: requisições com range / 206 Partial Content", and a reviewer reading that literally might expect the `206` to originate from the API rather than from storage.
+
+**Options:**
+
+### Option A: Redirect to a presigned GET; storage answers Range requests
+- `GET /videos/:public_id/stream` returns `302` to a short-lived presigned URL. The player issues Range requests against storage, which responds `206 Partial Content` with `Content-Range`.
+- **Pros:** Matches the C4 relation exactly. 10 GiB of playback traffic never touches the API, so streaming cannot exhaust API workers. `206`/Range semantics come from the storage implementation rather than hand-written code. Provable in e2e by following the redirect from inside the container and asserting the `206` plus `Content-Range`.
+- **Cons:** The `206` comes from storage, not the API — satisfying the requirement's substance while differing from the enunciado's illustrative wording. The presigned URL is a capability URL for its TTL (see Constraint 3).
+
+### Option B: Range proxy in the API
+- The API parses the `Range` header, fetches the matching byte range from storage, and returns `206` itself.
+- **Pros:** The `206` and `Content-Range` originate from the API, matching the most literal reading of the enunciado. The URL stays under API control for its whole life, so access can be revoked mid-stream.
+- **Cons:** Contradicts Constraint 2 — it puts the API back in the byte path for the heaviest traffic in the system. Every concurrent viewer occupies an API worker for the duration of playback, which is the same failure mode the upload strategy was designed to avoid.
+
+### Option C: HLS transcoding into segments
+- Transcode each upload into segmented renditions plus a manifest; the player fetches segments.
+- **Pros:** The industry-standard approach; enables adaptive bitrate and fast seeking; segments are trivially cacheable.
+- **Cons:** Transcoding 10 GiB costs hours of CPU per upload and multiplies stored bytes per rendition — against the project plan's explicit storage-growth concern. Requires an HLS-capable player, which is frontend work the phase excludes. Far beyond "reprodução via streaming".
+
+**Recommendation:** **Option A (presigned redirect, storage serves `206`)** — Constraint 2 decides it: the architecture diagram the project owns places streaming between frontend and storage, and Option B would contradict the documented architecture to satisfy a parenthetical example. The requirement's substance ("sem exigir download completo") is met and directly assertable. Because the wording tension is real and the mitigation is cheap, this TD should also settle whether to ship a `VIDEO_STREAM_MODE=redirect|proxy` switch (default `redirect`), which makes the range-proxy available as roughly a dozen lines plus one e2e without compromising the diagram.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-08: Download Delivery
+
+**Scope:** Backend
+
+**Capability:** Download do vídeo pelo usuário
+
+**Context:** Download is its own capability and its own acceptance item, and unlike streaming it requires authentication (Constraint 3). The mechanism must also force a file-save rather than inline playback, and the same reasoning that keeps 10 GiB uploads out of the API applies to 10 GiB downloads.
+
+**Options:**
+
+### Option A: `302` to a presigned GET with `ResponseContentDisposition: attachment`
+- After the JWT and ownership checks, the API signs a short-TTL GET URL carrying `response-content-disposition=attachment; filename="..."`. The SDK documents that response-header overrides are only honoured on a signed request, so the header cannot be injected by an anonymous caller.
+- **Pros:** Bytes bypass the API entirely. The save-as behaviour is enforced by storage from signed parameters. Reuses the presigning machinery TD-02 and TD-07 already require. The auth gate stays in the API, where the JWT lives.
+- **Cons:** The filename flows into a response header, making sanitization (path separators, CR/LF, quotes, length) a real injection surface — mitigated by a pure, unit-testable sanitizer. The signed URL remains usable for its TTL after issuance (Constraint 3).
+
+### Option B: Proxy the download through the API
+- The API streams the object body to the client with its own `Content-Disposition`.
+- **Pros:** The API controls the whole transfer and can enforce or revoke access per byte; no capability URL is exposed.
+- **Cons:** Ties up an API worker for a multi-gigabyte transfer per concurrent download — the exact failure mode the phase is meant to avoid, arriving through the egress door instead of the ingress one.
+
+### Option C: Reuse the streaming URL unchanged
+- Point download at the same presigned URL as playback.
+- **Pros:** No additional code at all.
+- **Cons:** Without `attachment` the browser plays the file inline instead of saving it, so the capability is not actually delivered. It also discards the authentication gate that distinguishes download from watching in the authorization model.
+
+**Recommendation:** **Option A (`302` with signed `attachment` disposition)** — symmetric with the upload decision (large payloads never traverse the API) and with the streaming decision (storage serves the bytes), while keeping authentication at the only layer that can enforce it. Option C fails the requirement outright; Option B reintroduces the byte-path problem on egress.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-09: Unique Public URL Identifier
+
+**Scope:** Backend
+
+**Capability:** URL única por vídeo, sem conflito com outros vídeos
+
+**Context:** Every video needs a public identifier for its URL that never collides. The project plan adds a qualitative goal — "uma URL curta e única" (§4) — so the raw primary key is not automatically the answer. Two stack facts constrain the options: the project is CommonJS (`typeorm-ts-node-commonjs`, ts-jest with CommonJS), and both `nanoid@6.0.2` and `uuid@14.0.3` now publish as ESM-only (`"type": "module"`). Existing precedent matters too: `ChannelsService` already handles unique-constraint collisions by retrying on Postgres error `23505` (`src/channels/channels.service.ts:6`).
+
+**Options:**
+
+### Option A: Expose the internal UUID as the public identifier
+- Use the entity's `@PrimaryGeneratedColumn('uuid')` value (the pattern `Channel` already uses) directly in URLs.
+- **Pros:** Zero additional code, column, or dependency. Uniqueness is already guaranteed by the primary key. No second identifier to keep in sync.
+- **Cons:** 36 characters — the opposite of the "URL curta" goal. Couples the public URL to the internal key, so the storage-key derivation and the public identifier can no longer evolve independently, and the internal key becomes externally enumerable surface.
+
+### Option B: Short base64url token from `crypto.randomBytes`, `UNIQUE` column, retry on `23505`
+- A dedicated `public_id` column holds a short URL-safe token generated from Node's built-in `crypto`. A `UNIQUE` index enforces uniqueness; an insert that trips `23505` regenerates and retries, exactly as `ChannelsService.createChannel` already does.
+- **Pros:** Short and URL-safe, meeting the project plan's goal. No dependency, so the CommonJS/ESM problem never arises. **The guarantee comes from the `UNIQUE` index plus the retry, not from entropy** — a deterministic database constraint rather than a probabilistic claim. Reuses an established project pattern. Keeps the internal key private.
+- **Cons:** An extra column, an extra index, and a generation helper to write and test. Two identifiers per video to reason about.
+
+### Option C: `nanoid`
+- The canonical short-id library, with a well-known alphabet and collision maths.
+- **Pros:** Battle-tested generator; configurable alphabet and length; widely recognized.
+- **Cons:** `nanoid@6` is ESM-only against a CommonJS project. Node 25 can `require()` an ESM graph, but routing a load-bearing dependency through that interop path — including under ts-jest — invites exactly the kind of module-resolution breakage that is expensive to debug. It also buys only the generator, while the `UNIQUE` index and retry (the part that actually guarantees uniqueness) still have to be written.
+
+### Option D: Per-channel slug derived from the title
+- Human-readable slug, scoped unique per channel.
+- **Pros:** Readable, SEO-friendly URLs.
+- **Cons:** Needs deduplication suffixes, must be derived from user-controlled text, and must either break or persist stale slugs when a title is edited in Phase 04. Substantially more behaviour than "URL única, sem conflito" requires, and not actually shorter.
+
+**Recommendation:** **Option B (short `crypto` token + `UNIQUE` + `23505` retry)** — it satisfies both the hard requirement and the project plan's shortness goal, adds no dependency (sidestepping the ESM/CommonJS mismatch entirely), and reuses a collision-retry pattern already proven in this codebase. Worth stating explicitly in the plan: uniqueness is guaranteed by the database constraint, with entropy only reducing retry frequency — this distinction separates a real guarantee from a probabilistic assertion.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-10: Video Status Lifecycle and Failure Semantics
+
+**Scope:** Backend
+
+**Capability:** Transversal — covers: `Pré-cadastro automático do vídeo como rascunho ao iniciar o upload`, `Processamento automático do vídeo após upload (extração de duração e metadados)`
+
+**Context:** The acceptance list requires the status cycle "rascunho → processando → pronto/erro" to be reflected in the database, and the persistence note requires a status column. Two things ride on getting the state set right the first time: Phase 04 builds its draft→publication flow on top of these states, and a Postgres `ENUM` column can only gain values later via a manual `ALTER TYPE ... ADD VALUE`. The decision also has to define what happens when processing fails — including how that reconciles with the project rule in `.claude/rules/nestjs-services.md` that every `catch` must rethrow.
+
+**Options:**
+
+### Option A: Four states — `draft` → `processing` → `ready` | `error`
+- The row is created `draft` at upload initiation, moves to `processing` on `complete`, and ends `ready` or `error`. An `error_reason` column stores a domain error code (not a stack trace).
+- **Pros:** Exactly the cycle the acceptance criterion names, with no interpretation needed. Minimal state set, so fewer invalid transitions to guard. `draft` carries the pre-registration requirement directly.
+- **Cons:** Does not distinguish "draft, bytes not yet uploaded" from "draft, bytes uploaded but not finalized" — a distinction the reconciliation sweep then has to infer from the multipart upload's own state rather than read from the row.
+
+### Option B: Five states — add `uploading` between `draft` and `processing`
+- `draft` on pre-registration, `uploading` once parts begin arriving, then as above.
+- **Pros:** Makes transfer-in-progress explicit, so a status endpoint can distinguish "never started" from "in flight" and the sweep has a cheaper signal.
+- **Cons:** Nothing can set `uploading` reliably — the API is deliberately out of the byte path (TD-02), so the transition depends on the client self-reporting progress, producing a state that is frequently wrong. Adds a value beyond the named cycle, inviting a mismatch with the acceptance wording.
+
+### Option C: Three states — `processing` → `ready` | `error`, with draft implied by null fields
+- No `draft` value; an unfinalized row is recognized by its empty metadata.
+- **Pros:** Fewest values; no enum migration concerns around the draft state.
+- **Cons:** Fails the explicit requirement that pre-registration be recorded as a draft, and replaces an explicit state with an implicit convention that every query must re-derive.
+
+**Recommendation:** **Option A (four states)** — it maps one-to-one onto the acceptance criterion and avoids Option B's unmaintainable state. The remaining semantics this TD must settle alongside the state set: (i) **failure classification** — deterministic failures (corrupt file, no video stream) short-circuit retries, while transient ones (storage 5xx, network) rethrow so the queue retries with backoff; retrying a corrupt file three times is pure waste. (ii) **The three-layer `catch` split** that satisfies `nestjs-services.md`: the processing *service* never swallows; the queue *processor* catches only to classify and **rethrows**, because the queue needs the throw to drive retry; and only the *terminal-failure listener* logs without rethrowing — rethrowing there would take down the worker. That listener is precisely the rule's documented "background task / event handler" carve-out, and recording it here keeps a reviewer from reading it as a violation. (iii) **Column representation** — a `varchar` + check constraint evolves more cheaply than a Postgres `ENUM` given Phase 04's upcoming visibility states, and the migration's `down()` must drop the type if an enum is chosen. (iv) **Reconciliation sweep** — closes the two gaps no client closes: orphan drafts (abort the multipart, remove the row) and `processing` rows stranded by an API crash between commit and enqueue (re-enqueue). This is the net that makes TD-01 Option A's lost-job window acceptable, and it is the first item to cut if the phase runs long — in which case the gaps become documented limitations rather than silent bugs.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-11: Bucket and Key Organization
+
+**Scope:** Backend
+
+**Capability:** Serviço de armazenamento de arquivos (vídeos e thumbnails)
+
+**Context:** The phase stores two asset classes with different access profiles: video files, which must stay private and be reached only through signed URLs, and thumbnails, which are not sensitive and will be requested in bulk by the Phase 04/07 listing grids. The project plan also flags storage growth as a first-class concern, so the key layout should not foreclose lifecycle policies later.
+
+**Options:**
+
+### Option A: Single bucket with prefixes (`videos/`, `thumbnails/`)
+- One bucket; asset class distinguished by key prefix.
+- **Pros:** One bucket to create and configure; simplest bootstrap. MinIO supports per-prefix anonymous policies (`mc anonymous set download alias/bucket/prefix`), so differentiated access is still reachable.
+- **Cons:** Access policy, lifecycle rules and metrics are all expressed as prefix conditions rather than bucket-level settings, which is easier to get subtly wrong. A policy mistake exposes video objects, not just thumbnails.
+
+### Option B: Two buckets — private videos, anonymous-download thumbnails
+- Videos in a bucket with no anonymous access; thumbnails in a bucket set to `mc anonymous set download`.
+- **Pros:** The security boundary is the bucket itself, so the blast radius of a policy error is limited to non-sensitive assets. Thumbnails get **stable, cacheable URLs** with no signature — which the Phase 04/07 grids need, and which keeps e2e assertions free of signature noise. Lifecycle and retention policies can differ per asset class without prefix conditions.
+- **Cons:** Two buckets to create and keep in sync at bootstrap; two names in configuration and in the env schema.
+
+### Option C: Keys partitioned by channel (`<channel_id>/<video_id>/...`)
+- Hierarchical keys grouping objects by owner.
+- **Pros:** Listing a channel's objects is a single prefix query; per-tenant policies become expressible later.
+- **Cons:** Solves an operational problem the phase does not have — `storage_key` and `thumbnail_key` are columns, so lookups never scan storage. It also bakes ownership into the key, so a future channel transfer would require moving objects. Orthogonal to the bucket question anyway.
+
+**Recommendation:** **Option B (two buckets)** — the differing access profiles are the point: thumbnails need unsigned cacheable URLs for future listing pages, while video objects must never be anonymously readable, and expressing that as a bucket boundary rather than a prefix condition makes the failure mode of a policy mistake far less severe. Two points the plan should fix regardless of the option chosen: object keys are derived from the internal UUID and **never** from user-supplied text (title or filename), and `storage_key`/`thumbnail_key` are persisted columns treated as the source of truth — never recomputed from other fields.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-12: S3 Client Library and Endpoint Configuration
+
+**Scope:** Backend
+
+**Capability:** Serviço de armazenamento de arquivos (vídeos e thumbnails)
+
+**Context:** The storage layer needs multipart lifecycle operations (create/presign-part/complete/abort), `headObject`, `putObject` for thumbnails, and presigned GET with response-header overrides. One non-obvious constraint shapes all of it: SigV4 signs the `Host` header, so a URL signed for the Compose-internal host `minio:9000` fails with `SignatureDoesNotMatch` when a browser on the host machine requests it at `localhost:9000`. The project rule that service hosts are always Compose service names (never `localhost`) interacts directly with this, since presigned URLs are consumed *outside* the Compose network.
+
+**Options:**
+
+### Option A: `@aws-sdk/client-s3` + `@aws-sdk/s3-request-presigner`
+- The official AWS v3 SDK. Verified from the docs: `forcePathStyle: true` with a custom `endpoint` puts the bucket in the URL path, which is what MinIO requires; `getSignedUrl` supports `UploadPart` and `GetObject` with `ResponseContentDisposition`; `CompletedPart` requires the `ETag` returned by each part upload.
+- **Pros:** The canonical S3 API surface, so swapping MinIO for real S3 in production is configuration only — exactly the portability the project plan assumes. Modular packages keep the installed surface to the S3 client plus the presigner. Documented support for every operation the phase needs, including signed response-header overrides.
+- **Cons:** Verbose command-object API. The AWS SDK's own dependency tree is sizeable. Path-style and dual-endpoint behaviour must be configured deliberately — neither is the default.
+
+### Option B: `minio` JavaScript SDK
+- MinIO's first-party client (`minio@8.0.7`).
+- **Pros:** Purpose-built for MinIO with a more concise API; path-style addressing is the default, so one class of misconfiguration disappears.
+- **Cons:** Couples the storage layer to a MinIO-shaped client when the stated production target is S3, undermining the swap the project plan assumes. Multipart presigning and response-header overrides follow MinIO's API shape rather than S3's, so a later migration is a rewrite rather than a config change.
+
+### Option C: `s3-lite-client`
+- A dependency-free lightweight S3 client.
+- **Pros:** Very small footprint; S3-compatible surface; no transitive dependency tree.
+- **Cons:** Materially smaller ecosystem and support surface than the official SDK for a load-bearing component. Coverage of the specific combination this phase needs — presigned `UploadPart` plus signed response-header overrides — would have to be verified feature by feature, and a gap discovered mid-implementation is expensive.
+
+**Recommendation:** **Option A (`@aws-sdk/client-s3` + `s3-request-presigner`)** — it is the only option that keeps "MinIO in dev, S3 in production" a configuration change rather than a rewrite, and its support for every operation the phase requires is documented rather than assumed. Whichever client is chosen, the dual-endpoint split must be explicit in the config namespace and the Joi schema: an **internal** endpoint (the Compose service name, used by API and worker for server-side calls) and a **public** endpoint used when signing URLs that clients outside the network will fetch. Both default to the Compose service name per the project's Docker rule — which is also what lets the e2e suite, running inside the network, actually `PUT` to a presigned URL.
+
+**Decision:** _[pending]_
+
+---
+
+## TD-13: Storage Service Abstraction and Test Strategy
+
+**Scope:** Backend
+
+**Capability:** Serviço de armazenamento de arquivos (vídeos e thumbnails)
+
+**Context:** There is a direct conflict to resolve here, which is why this is a decision and not an implementation detail. The project's own testing guide (`.claude/skills/testing-guide-nestjs-project/references/external-systems.md:40-48`) prescribes "Object Storage — Local Filesystem": a `StorageService` abstraction with a local-filesystem driver for development and tests, S3 only in production. The challenge contract requires the opposite posture — "Infra real, testada. Fila, worker e storage precisam subir no Compose e ser exercitados pelos testes: não simule o que dá para rodar de verdade." The technical fact that breaks the tie is that a filesystem driver **cannot presign**, and presigned URLs are the entire mechanism of TD-02, TD-07 and TD-08.
+
+**Options:**
+
+### Option A: S3-only service, tested against the Compose MinIO
+- A single `StorageService` speaking S3 via the chosen client. Integration tests run against the real `minio` service, with a small part size (5 MiB, the S3 minimum) so a real two-part multipart upload completes in under a second.
+- **Pros:** Tests exercise the mechanism that actually ships — signature correctness, path-style addressing, Range/`206` behaviour and multipart assembly are all properties no mock reproduces. Satisfies the challenge's infra-real requirement directly. No dead driver to maintain.
+- **Cons:** Storage integration tests require the Compose stack to be up, so they cannot run in a bare checkout. Contradicts the current testing-guide reference, which must then be updated in the phase's closing task (a documentation fix, tracked separately from this phase's code scope).
+
+### Option B: Driver abstraction with local-filesystem and S3 drivers (current guide)
+- Keep the guide's shape: an interface with a `local` driver used in tests and an `s3` driver in production.
+- **Pros:** Tests run with no external service and no cleanup beyond a temp directory; fast and hermetic. Matches existing project documentation, so nothing needs rewriting.
+- **Cons:** The local driver cannot presign, so every test of the upload, streaming and download paths would exercise a fabricated URL rather than the real contract — the signature, path-style and Range behaviours most likely to break would be exactly the untested parts. It also means maintaining a second driver that never runs in production, and it conflicts with the challenge's explicit instruction not to simulate what can be run for real.
+
+### Option C: S3-only service tested against Testcontainers-managed MinIO
+- As Option A, but tests start their own MinIO container rather than using the Compose service.
+- **Pros:** Tests are self-contained and isolated per run; no dependence on an already-running stack.
+- **Cons:** Adds a container-orchestration dependency and Docker-socket access to the test environment, and the project's established pattern is already to test against the Compose services (the nine existing `*.integration-spec.ts` files run against the Compose `db`). Diverging for storage alone adds a second testing idiom for no gain the Compose service does not already provide.
+
+**Recommendation:** **Option A (S3-only against the Compose MinIO)** — the presigning requirement makes the local driver not merely weaker but structurally unable to exercise the phase's core contract, and the challenge explicitly asks for real infrastructure in the tests. It also follows the project's existing precedent of integration-testing against Compose services rather than introducing a second mechanism. This decision supersedes the guidance in the testing guide's `external-systems.md` for object storage; updating that reference belongs to the phase's closing documentation task, since `docs/desafio.txt` requires AI-foundation docs to stay consistent with the code.
+
+**Decision:** _[pending]_
+
+---
+
+## Decision Dependencies
+
+- **TD-03** presupposes TD-02 — the completion signal only makes sense once the upload protocol is fixed (and is near-forced by Option A).
+- **TD-05** presupposes TD-11 and TD-12 — probing over a signed URL requires the key layout and a client capable of presigning GET.
+- **TD-07** and **TD-08** presuppose TD-11 and TD-12 for the same reason.
+- **TD-10** presupposes TD-01 — retry policy, DLQ semantics and the reconciliation sweep are shaped by the queue's native capabilities.
+- **TD-13** presupposes TD-02 — the abstraction's shape is determined by whether presigning is part of the contract.
+- **TD-06** presupposes TD-04 — how FFmpeg is invoked depends on how the binary reaches the image.
+
+---
+
+## Decisions Summary
+
+| ID | Scope | Decision | Recommendation | Choice |
+|----|-------|----------|---------------|--------|
+| TD-01 | Backend | Queue Technology | A (BullMQ + Redis via `@nestjs/bullmq`) | _[pending]_ |
+| TD-02 | Cross-layer | 10GB Upload Strategy | A (Presigned multipart, direct to storage) | _[pending]_ |
+| TD-03 | Backend | How the API Learns the Upload Finished | A (Client `POST .../upload/complete`) | _[pending]_ |
+| TD-04 | Backend | Worker Topology and FFmpeg Availability | A (Separate entrypoint in `nestjs-project`) | _[pending]_ |
+| TD-05 | Backend | How the Worker Reads Video Bytes | A (`ffprobe` over presigned HTTP URL) | _[pending]_ |
+| TD-06 | Backend | FFmpeg Invocation Layer | A (`execFile` behind injectable runner) | _[pending]_ |
+| TD-07 | Backend | Streaming Delivery | A (Presigned redirect; storage serves `206`) | _[pending]_ |
+| TD-08 | Backend | Download Delivery | A (`302` + signed `attachment` disposition) | _[pending]_ |
+| TD-09 | Backend | Unique Public URL Identifier | B (`crypto` token + `UNIQUE` + `23505` retry) | _[pending]_ |
+| TD-10 | Backend | Video Status Lifecycle and Failure Semantics | A (Four states: draft/processing/ready/error) | _[pending]_ |
+| TD-11 | Backend | Bucket and Key Organization | B (Two buckets: private videos, public thumbnails) | _[pending]_ |
+| TD-12 | Backend | S3 Client Library and Endpoint Configuration | A (`@aws-sdk/client-s3` + `s3-request-presigner`) | _[pending]_ |
+| TD-13 | Backend | Storage Abstraction and Test Strategy | A (S3-only against Compose MinIO) | _[pending]_ |
