@@ -4,7 +4,7 @@ name: phase-03-videos
 sources_mtime:
   docs/project-plan.md: "2026-11-09T19:58:23-03:00"
   docs/desafio.txt: "2026-12-06T13:24:13-03:00"
-  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-06T17:32:47-03:00"
+  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-06T17:46:16-03:00"
   docs/decisions/technical-decisions-openapi-docs-nestjs.md: "2026-11-09T19:58:23-03:00"
   docs/phases/phase-01-configuracao-base/context.md: "2026-11-09T19:58:23-03:00"
   docs/phases/phase-02-auth/context.md: "2026-11-09T19:58:23-03:00"
@@ -49,14 +49,19 @@ sources_mtime:
 | Ref | Source | Scope | Topic | Status | Decision | Libraries |
 |-----|--------|-------|-------|--------|----------|-----------|
 | phase-03-videos/TD-01 | phase | Backend | Queue Technology | decided | A (BullMQ + Redis via `@nestjs/bullmq`) | @nestjs/bullmq, bullmq |
+|     └─ Last revision: 2026-12-06 — Retry parameters fixed for the plan: 3 attempts with exponential backoff starting at 5 … | | | | | | |
 | phase-03-videos/TD-02 | phase | Backend | 10GB Upload Strategy | decided | A (Presigned multipart, direct to storage) | — |
+|     └─ Last revision: 2026-12-06 — Upload parameters and part integrity fixed for the plan: declared size at most 10 GiB (… | | | | | | |
 | phase-03-videos/TD-03 | phase | Backend | How the API Learns the Upload Finished | decided | A (Client `POST .../upload/complete`; API verifies parts against storage) | — |
 | phase-03-videos/TD-04 | phase | Backend | Worker Topology and FFmpeg Availability | decided | A (Separate entrypoint in `nestjs-project`) | ffmpeg |
 | phase-03-videos/TD-05 | phase | Backend | How the Worker Reads Video Bytes for Analysis | decided | A (`ffprobe` over presigned HTTP URL) | — |
+|     └─ Last revision: 2026-12-06 — The presigned URL handed to `ffprobe`/`ffmpeg` is valid for 15 min (env-configurable, J… | | | | | | |
 | phase-03-videos/TD-06 | phase | Backend | FFmpeg Invocation Layer | decided | A (`execFile` behind injectable runner) | — |
 |     └─ Last revision: 2026-12-06 — Thumbnail frame taken at 10% of the probed duration (a single frame, seeking to… | | | | | | |
 | phase-03-videos/TD-07 | phase | Backend | Streaming Delivery | decided | A (Presigned redirect; storage serves `206`), no proxy switch | — |
+|     └─ Last revision: 2026-12-06 — The open question in the Recommendation is closed: no `VIDEO_STREAM_MODE` switch ships;… | | | | | | |
 | phase-03-videos/TD-08 | phase | Backend | Download Delivery | decided | A (`302` + signed `attachment` disposition) | — |
+|     └─ Last revision: 2026-12-06 — The download URL is valid for 15 min (env-configurable, Joi default); it only has to st… | | | | | | |
 | phase-03-videos/TD-09 | phase | Backend | Unique Public URL Identifier | decided | B (`crypto` token + `UNIQUE` + `23505` retry) | — |
 | phase-03-videos/TD-10 | phase | Backend | Video Status Lifecycle and Failure Semantics | decided | A (Four states: draft/processing/ready/error) | — |
 |     └─ Last revision: 2026-12-06 — Boundary with Phase 04: `status` carries only the processing lifecycle; `draft`… | | | | | | |
@@ -65,9 +70,10 @@ sources_mtime:
 | phase-03-videos/TD-12 | phase | Backend | S3 Client Library and Endpoint Configuration | decided | A (`@aws-sdk/client-s3` + `s3-request-presigner`) | @aws-sdk/client-s3, @aws-sdk/s3-request-presigner |
 | phase-03-videos/TD-13 | phase | Backend | Storage Service Abstraction and Test Strategy | decided | A (S3-only against Compose MinIO) | — |
 | phase-03-videos/TD-14 | phase | Backend | Authorization Model for Video Endpoints | decided | A (Open consumption, closed production; download authenticated) | — |
-|     └─ Last revision: 2026-12-06 — Phase 03 boundary: a `ready` video is watchable by anyone holding its link… | | | | | | |
+|     └─ Last revision: 2026-12-06 — The delete route is `DELETE /videos/:public_id`, aligned with every other video route, … | | | | | | |
 | phase-03-videos/TD-15 | phase | Backend | Accepted Input Formats and Browser Playback Compatibility | decided | B (Allowlist declared at upload start, verified by `ffprobe`) | — |
 | phase-03-videos/TD-16 | phase | Backend | Storage Retention and Cleanup | decided | A (Clean up at the event, sweep as catch-up) | — |
+|     └─ Last revision: 2026-12-06 — Sweep parameters fixed for the plan: the sweep runs every 15 min; a `draft` without `co… | | | | | | |
 
 _Source files:_
 
@@ -94,10 +100,16 @@ _Source files:_
 **Recommendation:** it is the only option satisfying all four criteria simultaneously: a visible `redis` service in Compose, an event-driven completion signal that makes the asynchronous e2e deterministic without sleeps, native Nest DI integration, and retry/backoff/dedup as plain job options. pg-boss is the stronger answer on transactional integrity, and that advantage is real — but it would leave the Compose criterion to argument and fork queue tables away from TypeORM's migration history. The lost-job window Redis introduces is closed deliberately by the reconciliation sweep in TD-10 rather than left open.
 **Libraries:** @nestjs/bullmq, bullmq
 
+**Revisions:**
+- 2026-12-06 — Retry parameters fixed for the plan: 3 attempts with exponential backoff starting at 5 s (`attempts: 3`, `backoff: { type: 'exponential', delay: 5000 }`), env-configurable with Joi defaults. Deterministic failures still skip retries per TD-10 (i). Rationale: plan parameter set accepted by the project owner at `/plan-build`.
+
 ### phase-03-videos/TD-02
 
 **Recommendation:** it is the only option that is simultaneously within the 5 GiB-per-request limit, resumable as `docs/project-plan.md` §4 requires ("permita retomar em caso de falha de conexão"), and structurally outside the API's byte path. Resumability is binding, not optional: an endpoint that reports the parts storage already holds (read from storage via `ListParts`, never from the client) and re-issues presigned URLs for the missing ones (paginated) is a requirement of the phase, covering both a dropped connection and a transfer that outlives a signature window. Integrity is enforced by storage and API, not trusted to the client: each part carries a checksum that storage verifies on `PUT`, and the API verifies the assembled part list before completing (TD-03). The client keeps no etags or per-part state. Its cost is real bookkeeping complexity, which is why TD-03 (completion signal) and TD-10 (orphan cleanup) exist as separate decisions rather than being folded in. Option B is eliminated by arithmetic, not preference; Option D by the challenge contract.
 **Libraries:** —
+
+**Revisions:**
+- 2026-12-06 — Upload parameters and part integrity fixed for the plan: declared size at most 10 GiB (10 × 1024³ bytes); fixed 64 MiB parts, so at most 160 parts; each presigned `UploadPart` URL valid for 1 h. Each part is sent with a `Content-MD5` header that storage verifies, rejecting a mismatching part (`BadDigest`); `Content-MD5` is not an `x-amz-*` header, so it needs no signing, which matters because the presigner leaves the body unsigned (`UNSIGNED-PAYLOAD`). An integration test against the Compose MinIO proves a corrupted part is rejected. Values are env-configurable with Joi defaults. Rationale: the project owner chose `Content-MD5` over `x-amz-checksum-sha256` (S3 documents the check; a SHA-256 header would have to be signed with a value the API does not know when signing); browsers lack native MD5, so the frontend phase adds a small MD5 library.
 
 ### phase-03-videos/TD-03
 
@@ -114,6 +126,9 @@ _Source files:_
 **Recommendation:** it is the only option whose cost is proportional to the work rather than to the file, and FFmpeg's HTTP protocol supports it as a first-class, tunable path rather than a trick. The dependency on Range support is satisfied by both MinIO and S3. Option C must be rejected on correctness, not just performance: seeking is required by both the probe and the thumbnail step.
 **Libraries:** —
 
+**Revisions:**
+- 2026-12-06 — The presigned URL handed to `ffprobe`/`ffmpeg` is valid for 15 min (env-configurable, Joi default). Rationale: plan parameter set accepted by the project owner at `/plan-build`.
+
 ### phase-03-videos/TD-06
 
 **Recommendation:** Option B's deprecation is decisive for a path this central, and Option A's cost is a small wrapper that in exchange yields no new dependency, shell-injection safety by construction, a cleanly unit-testable pure parser, and direct access to the FFmpeg HTTP options TD-05 relies on. The apt-installed version from TD-04 must then be recorded in `library-refs.md` as a system dependency, since it is no longer visible in `package.json`.
@@ -128,10 +143,16 @@ _Source files:_
 **Recommendation:** Constraint 2 decides it: the architecture diagram the project owns places streaming between frontend and storage, and Option B would contradict the documented architecture to satisfy a parenthetical example. The requirement's substance ("sem exigir download completo") is met and directly assertable. Because the wording tension is real and the mitigation is cheap, this TD should also settle whether to ship a `VIDEO_STREAM_MODE=redirect|proxy` switch (default `redirect`), which makes the range-proxy available as roughly a dozen lines plus one e2e without compromising the diagram.
 **Libraries:** —
 
+**Revisions:**
+- 2026-12-06 — The open question in the Recommendation is closed: no `VIDEO_STREAM_MODE` switch ships; streaming is redirect-only, as the Decision records. The stream URL is valid for 4 h (env-configurable, Joi default), long enough for a long video watched with seeks, since any Range request after expiry fails. Rationale: decided by the project owner in `/research`; TTL from the plan parameter set accepted at `/plan-build`.
+
 ### phase-03-videos/TD-08
 
 **Recommendation:** symmetric with the upload decision (large payloads never traverse the API) and with the streaming decision (storage serves the bytes), while keeping whatever access gate TD-14 settles at the only layer that can enforce it (the API, where the JWT lives). Option C fails the requirement outright; Option B reintroduces the byte-path problem on egress.
 **Libraries:** —
+
+**Revisions:**
+- 2026-12-06 — The download URL is valid for 15 min (env-configurable, Joi default); it only has to start the transfer, which continues past expiry. Rationale: plan parameter set accepted by the project owner at `/plan-build`.
 
 ### phase-03-videos/TD-09
 
@@ -171,6 +192,7 @@ _Source files:_
 
 **Revisions:**
 - 2026-12-06 — Phase 03 boundary: a `ready` video is watchable by anyone holding its link (this phase ships no listing, so access is link-only in practice); publication and visibility belong to Phase 04 and will gate on a separate field (see the TD-10 revision). `DELETE /videos/:id` ships in this phase (authenticated channel owner; removes the video's prefix in both buckets per TD-16). Editing video information (title, description, category, custom thumbnail) is Phase 04; the title is supplied at `POST /videos`. Rationale: the project owner confirmed that Phase 04 is outside this challenge and kept the endpoint matrix and TD-16's deletion rule as decided. (Resolves AMB-3 of the phase validation.)
+- 2026-12-06 — The delete route is `DELETE /videos/:public_id`, aligned with every other video route, so the client only needs the public id. Throttling values: `GET /videos/:public_id/status` and part-URL re-issuance 60 req/min; stream `@SkipThrottle()`; every other route keeps the inherited 10 req/min. Rationale: the project owner chose route consistency over the literal `:id` of the endpoint matrix, and accepted the plan parameter set at `/plan-build`.
 
 ### phase-03-videos/TD-15
 
@@ -181,6 +203,9 @@ _Source files:_
 
 **Recommendation:** a deterministic failure can never become playable, so keeping its original has no product value; the row keeps the reason the owner needs. Space is reclaimed immediately where the outcome is certain, and kept for a grace period only where reprocessing could still succeed. It relies only on mechanisms this phase already builds, stays portable between MinIO and S3, and every rule is assertable against the Compose MinIO. Option C cannot replace the sweep on MinIO, and Option D leaves §4 unaddressed. Grace period and sweep interval are plan parameters.
 **Libraries:** —
+
+**Revisions:**
+- 2026-12-06 — Sweep parameters fixed for the plan: the sweep runs every 15 min; a `draft` without `complete` for 24 h is an orphan (multipart aborted, row removed); a `processing` row with no job for 30 min is re-enqueued; the original of a transient-exhausted failure is kept 7 days, then deleted. All values env-configurable with Joi defaults. Rationale: plan parameter set accepted by the project owner at `/plan-build`.
 
 ## Inherited Decisions Detail
 

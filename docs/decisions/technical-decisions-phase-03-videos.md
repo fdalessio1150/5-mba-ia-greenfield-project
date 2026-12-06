@@ -74,6 +74,9 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 **Decision:** A (BullMQ + Redis via `@nestjs/bullmq`)
 **Libraries:** @nestjs/bullmq, bullmq
 
+**Revisions:**
+- 2026-12-06 — Retry parameters fixed for the plan: 3 attempts with exponential backoff starting at 5 s (`attempts: 3`, `backoff: { type: 'exponential', delay: 5000 }`), env-configurable with Joi defaults. Deterministic failures still skip retries per TD-10 (i). Rationale: plan parameter set accepted by the project owner at `/plan-build`.
+
 ---
 
 ## TD-02: 10GB Upload Strategy
@@ -109,6 +112,9 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 **Recommendation:** **Option A (presigned multipart)** — it is the only option that is simultaneously within the 5 GiB-per-request limit, resumable as `docs/project-plan.md` §4 requires ("permita retomar em caso de falha de conexão"), and structurally outside the API's byte path. Resumability is binding, not optional: an endpoint that reports the parts storage already holds (read from storage via `ListParts`, never from the client) and re-issues presigned URLs for the missing ones (paginated) is a requirement of the phase, covering both a dropped connection and a transfer that outlives a signature window. Integrity is enforced by storage and API, not trusted to the client: each part carries a checksum that storage verifies on `PUT`, and the API verifies the assembled part list before completing (TD-03). The client keeps no etags or per-part state. Its cost is real bookkeeping complexity, which is why TD-03 (completion signal) and TD-10 (orphan cleanup) exist as separate decisions rather than being folded in. Option B is eliminated by arithmetic, not preference; Option D by the challenge contract.
 
 **Decision:** A (Presigned multipart, direct to storage)
+
+**Revisions:**
+- 2026-12-06 — Upload parameters and part integrity fixed for the plan: declared size at most 10 GiB (10 × 1024³ bytes); fixed 64 MiB parts, so at most 160 parts; each presigned `UploadPart` URL valid for 1 h. Each part is sent with a `Content-MD5` header that storage verifies, rejecting a mismatching part (`BadDigest`); `Content-MD5` is not an `x-amz-*` header, so it needs no signing, which matters because the presigner leaves the body unsigned (`UNSIGNED-PAYLOAD`). An integration test against the Compose MinIO proves a corrupted part is rejected. Values are env-configurable with Joi defaults. Rationale: the project owner chose `Content-MD5` over `x-amz-checksum-sha256` (S3 documents the check; a SHA-256 header would have to be signed with a value the API does not know when signing); browsers lack native MD5, so the frontend phase adds a small MD5 library.
 
 ---
 
@@ -204,6 +210,9 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 
 **Decision:** A (`ffprobe` over presigned HTTP URL)
 
+**Revisions:**
+- 2026-12-06 — The presigned URL handed to `ffprobe`/`ffmpeg` is valid for 15 min (env-configurable, Joi default). Rationale: plan parameter set accepted by the project owner at `/plan-build`.
+
 ---
 
 ## TD-06: FFmpeg Invocation Layer
@@ -270,6 +279,9 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 
 **Decision:** A (Presigned redirect; storage serves `206`) — without the `VIDEO_STREAM_MODE` proxy switch
 
+**Revisions:**
+- 2026-12-06 — The open question in the Recommendation is closed: no `VIDEO_STREAM_MODE` switch ships; streaming is redirect-only, as the Decision records. The stream URL is valid for 4 h (env-configurable, Joi default), long enough for a long video watched with seeks, since any Range request after expiry fails. Rationale: decided by the project owner in `/research`; TTL from the plan parameter set accepted at `/plan-build`.
+
 ---
 
 ## TD-08: Download Delivery
@@ -300,6 +312,9 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 **Recommendation:** **Option A (`302` with signed `attachment` disposition)** — symmetric with the upload decision (large payloads never traverse the API) and with the streaming decision (storage serves the bytes), while keeping whatever access gate TD-14 settles at the only layer that can enforce it (the API, where the JWT lives). Option C fails the requirement outright; Option B reintroduces the byte-path problem on egress.
 
 **Decision:** A (`302` + signed `attachment` disposition)
+
+**Revisions:**
+- 2026-12-06 — The download URL is valid for 15 min (env-configurable, Joi default); it only has to start the transfer, which continues past expiry. Rationale: plan parameter set accepted by the project owner at `/plan-build`.
 
 ---
 
@@ -503,6 +518,7 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 
 **Revisions:**
 - 2026-12-06 — Phase 03 boundary: a `ready` video is watchable by anyone holding its link (this phase ships no listing, so access is link-only in practice); publication and visibility belong to Phase 04 and will gate on a separate field (see the TD-10 revision). `DELETE /videos/:id` ships in this phase (authenticated channel owner; removes the video's prefix in both buckets per TD-16). Editing video information (title, description, category, custom thumbnail) is Phase 04; the title is supplied at `POST /videos`. Rationale: the project owner confirmed that Phase 04 is outside this challenge and kept the endpoint matrix and TD-16's deletion rule as decided. (Resolves AMB-3 of the phase validation.)
+- 2026-12-06 — The delete route is `DELETE /videos/:public_id`, aligned with every other video route, so the client only needs the public id. Throttling values: `GET /videos/:public_id/status` and part-URL re-issuance 60 req/min; stream `@SkipThrottle()`; every other route keeps the inherited 10 req/min. Rationale: the project owner chose route consistency over the literal `:id` of the endpoint matrix, and accepted the plan parameter set at `/plan-build`.
 
 ---
 
@@ -575,6 +591,9 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 **Recommendation:** **Option A (clean up at the event, sweep as catch-up)** — a deterministic failure can never become playable, so keeping its original has no product value; the row keeps the reason the owner needs. Space is reclaimed immediately where the outcome is certain, and kept for a grace period only where reprocessing could still succeed. It relies only on mechanisms this phase already builds, stays portable between MinIO and S3, and every rule is assertable against the Compose MinIO. Option C cannot replace the sweep on MinIO, and Option D leaves §4 unaddressed. Grace period and sweep interval are plan parameters.
 
 **Decision:** A (Clean up at the event, sweep as catch-up)
+
+**Revisions:**
+- 2026-12-06 — Sweep parameters fixed for the plan: the sweep runs every 15 min; a `draft` without `complete` for 24 h is an orphan (multipart aborted, row removed); a `processing` row with no job for 30 min is re-enqueued; the original of a transient-exhausted failure is kept 7 days, then deleted. All values env-configurable with Joi defaults. Rationale: plan parameter set accepted by the project owner at `/plan-build`.
 
 ---
 
