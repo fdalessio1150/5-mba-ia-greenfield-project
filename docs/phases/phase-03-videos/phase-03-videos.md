@@ -128,7 +128,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 ### SI-03.4 — Endpoint POST /videos (pré-cadastro + início do upload)
 
 **Route:** POST /videos
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-create.plan.md`
 **Authorization:** Authenticated (cria no canal do próprio usuário)
 
 **Description:** Ao iniciar o upload, o vídeo é pré-cadastrado como rascunho e o cliente recebe as URLs pré-assinadas das partes. Os bytes vão direto do cliente ao storage, sem passar pela API.
@@ -181,7 +181,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 ### SI-03.5 — Endpoint GET /videos/:public_id/upload (retomada do upload)
 
 **Route:** GET /videos/:public_id/upload
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-upload-state.plan.md`
 **Authorization:** Owner (outro canal → 404)
 
 **Description:** Permite retomar um upload interrompido. A API consulta no storage quais partes já chegaram e emite URLs novas só para as que faltam.
@@ -256,7 +256,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 ### SI-03.7 — Endpoint POST /videos/:public_id/upload/complete
 
 **Route:** POST /videos/:public_id/upload/complete
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-upload-complete.plan.md`
 **Authorization:** Owner (outro canal → 404)
 
 **Description:** O cliente avisa que terminou. A API confere no storage se todas as partes estão lá com o tamanho certo, monta o arquivo, confirma o tamanho, passa o vídeo para `processing` e enfileira o processamento.
@@ -436,7 +436,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 ### SI-03.11 — Endpoint GET /videos/:public_id/status
 
 **Route:** GET /videos/:public_id/status
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-status.plan.md`
 **Authorization:** Owner (outro canal → 404)
 
 **Description:** O dono acompanha o progresso do processamento por polling. É a única rota que mostra `draft`, `processing` e `error` com o motivo.
@@ -467,7 +467,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 ### SI-03.12 — Endpoint GET /videos/:public_id (metadados públicos)
 
 **Route:** GET /videos/:public_id
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-details.plan.md`
 **Authorization:** Anonymous (`@Public()`)
 
 **Description:** Expõe a URL única do vídeo. Qualquer pessoa com o link vê título, metadados, thumbnail e canal de um vídeo `ready`.
@@ -498,7 +498,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 ### SI-03.13 — Endpoint GET /videos/:public_id/stream
 
 **Route:** GET /videos/:public_id/stream
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-stream.plan.md`
 **Authorization:** Anonymous (`@Public()`), sem throttle
 
 **Description:** Reprodução por streaming: a API só autoriza e redireciona. O storage entrega os bytes por Range, então o player começa sem baixar o arquivo inteiro.
@@ -529,7 +529,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 ### SI-03.14 — Endpoint GET /videos/:public_id/download
 
 **Route:** GET /videos/:public_id/download
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-download.plan.md`
 **Authorization:** Authenticated (qualquer usuário logado)
 
 **Description:** Download do vídeo por usuário autenticado. A API emite uma URL curta que força o navegador a salvar o arquivo, e o storage entrega os bytes.
@@ -595,7 +595,7 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 ### SI-03.16 — Endpoint DELETE /videos/:public_id
 
 **Route:** DELETE /videos/:public_id
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-delete.plan.md`
 **Authorization:** Owner (outro canal → 404)
 
 **Description:** O dono exclui o vídeo. Ele some de todas as rotas na hora, e a limpeza do storage fica com o worker.
