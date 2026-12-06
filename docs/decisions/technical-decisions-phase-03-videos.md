@@ -3,7 +3,7 @@ scope_type: phase
 related_phases: [3]
 status: pending
 date: 2026-12-06
-scope_description: "Backend foundation for video upload and processing: queue technology, 10GB upload strategy, upload-completion handoff, video worker topology and FFmpeg access, metadata/thumbnail extraction, streaming and download delivery, unique public URL identifier, video status lifecycle and failure semantics, object storage organization/client, and the authorization model for video endpoints."
+scope_description: "Backend foundation for video upload and processing: queue technology, 10GB upload strategy, upload-completion handoff, video worker topology and FFmpeg access, metadata/thumbnail extraction, streaming and download delivery, unique public URL identifier, video status lifecycle and failure semantics, object storage organization/client, the authorization model for video endpoints, and the accepted input formats for browser playback."
 ---
 
 # Technical Decisions — Phase 03: Upload e Processamento de Vídeos
@@ -40,6 +40,7 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 | "O ciclo de status do vídeo e o que acontece em caso de falha no processamento" | TD-10 |
 | Object storage — "como usá-lo (organização de buckets/chaves, upload pré-assinado)" | TD-11 (buckets/keys), TD-12 (client and endpoints), TD-13 (abstraction and test strategy) |
 | Access rules across upload, streaming and download (needed by the plan's Authorization Matrix) | TD-14 |
+| Which uploaded formats can actually be streamed (raised by `/plan-validate` as MD-1; ties upload, processing and "Reprodução via streaming") | TD-15 |
 
 ---
 
@@ -489,6 +490,42 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 
 ---
 
+## TD-15: Accepted Input Formats and Browser Playback Compatibility
+
+**Scope:** Backend
+
+**Capability:** Transversal — covers: `Upload de vídeos com suporte a arquivos de até 10GB sem impacto na performance`, `Processamento automático do vídeo após upload (extração de duração e metadados)`, `Reprodução via streaming (sem necessidade de download completo)`
+
+**Context:** Raised by `/plan-validate` as MD-1. TD-07 streams the stored file as-is, and the phase has no transcoding step (`docs/desafio.txt` defines processing as "extração de duração e metadados" plus a thumbnail). So whatever the user uploads is exactly what the browser receives, and a video can only be watched if the browser can decode it. Browsers do not play everything FFmpeg reads. Per MDN's container guide, MP4 and WebM are the containers supported across browsers, QuickTime (MOV) is listed only for Safari, and Matroska (MKV) and AVI are not listed at all. Per caniuse, HEVC/H.265 is "partial" in Chrome, Edge and Firefox (hardware- and OS-dependent) because it "is complex and expensive to license", and per MDN AV1 in Safari needs recent Apple hardware. H.264 plays in every major browser. A detail that shapes the check: FFmpeg's `mov/mp4` demuxer reports MOV and MP4 under the same `format_name`, and its `matroska` handling covers both MKV and WebM, so the container alone cannot tell them apart; the codecs can. Without a policy, `ready` would mean "processed" but not necessarily "watchable", which weakens the streaming deliverable.
+
+**Options:**
+
+### Option A: Accept any file FFmpeg can read; stream it as-is
+- No format gate. If `ffprobe` can read the file and the thumbnail can be extracted, the video becomes `ready`. Container and codecs are recorded as metadata.
+- **Pros:** Nothing new to build or test. No upload is refused. Strictly within the challenge's literal processing scope.
+- **Cons:** `ready` does not guarantee playback: an MKV, AVI or HEVC upload becomes a `ready` video that fails to play in some or all browsers, and nothing tells the owner why. The streaming deliverable ("o vídeo deve começar a ser reproduzido", `docs/project-plan.md` §4) holds only for files that happen to be compatible.
+
+### Option B: Allowlist of browser-playable formats, checked twice (declared at upload start, verified by `ffprobe`)
+- At `POST /videos` the client declares the file's MIME type and the API accepts only `video/mp4` and `video/webm`; the declared type is set as the object's `Content-Type` when the multipart upload is created, so storage serves it correctly on stream. The declaration is client-controlled, so it is only a cheap early refusal, not the gate. The gate is in the worker, which reuses the `ffprobe` result it already fetches (TD-05/TD-06) and checks the actual streams against the allowlist: MP4 family with H.264 video and AAC or MP3 audio, or WebM family with VP8/VP9 video and Opus or Vorbis audio; audio may be absent. Anything else ends in `error` with a domain code such as `UNSUPPORTED_FORMAT`, classified as a deterministic failure (no retry, per TD-10).
+- **Pros:** `ready` means "plays in Chrome, Firefox, Safari and Edge". No extra CPU or storage: the check is a pure function over a probe that already happens. Fits TD-10's failure classification and is easy to unit-test from `ffprobe` JSON fixtures. The early MIME check refuses the obvious mismatch before 10 GiB moves.
+- **Cons:** Refuses uploads users expect to work, notably iPhone recordings, which commonly use HEVC in a MOV container. A file that lies about its MIME type is still caught only after the full upload. The allowlist needs one explicit judgment call: HEVC and AV1 are excluded because their support depends on hardware, not on the browser alone.
+
+### Option C: Transcode every upload into an H.264/AAC MP4 rendition
+- The worker re-encodes each upload into a browser-safe MP4 (with `+faststart`), streams that rendition, and keeps the original for download.
+- **Pros:** Any format FFmpeg can decode becomes watchable everywhere. The most robust user experience.
+- **Cons:** Re-encoding up to 10 GiB costs hours of CPU per upload, and storing a second rendition roughly doubles storage, against the explicit storage-growth concern in `docs/project-plan.md` §4 ("vídeos grandes consomem muito espaço"). It also adds a requirement that no source names: the challenge defines processing as metadata plus thumbnail, and `docs/desafio.txt` forbids inventing requirements ("Não invente requisitos, decisões ou comportamentos sem origem identificável").
+
+### Option D: Remux only (change the container, never the codecs)
+- Accept compatible codecs in any container (for example H.264/AAC inside MOV or MKV) and rewrite them into MP4 with `-c copy -movflags +faststart`, without re-encoding.
+- **Pros:** Widens the accepted containers at low CPU cost, since no decoding happens.
+- **Cons:** The worker must read and write the entire file, which contradicts TD-05's choice that processing cost scales with the work, not the file size. It needs local scratch space or a streamed multipart re-upload, plus a second object or a replace-in-place step. It still refuses HEVC, so it does not solve the iPhone case, and it is also absent from the challenge's processing scope.
+
+**Recommendation:** **Option B (allowlist, declared at upload start and verified by `ffprobe`)** — it makes `ready` mean "watchable in every major browser" at no extra CPU or storage, by reusing the `ffprobe` call the phase already makes (TD-05/TD-06) and routing rejections through TD-10's deterministic-failure path. Option A leaves the streaming deliverable dependent on luck; Options C and D add whole-file processing that `docs/project-plan.md` §4's storage concern argues against and that no source of this phase asks for. The cost is recorded, not hidden: HEVC/MOV uploads such as iPhone recordings are refused with `UNSUPPORTED_FORMAT`, and transcoding stays a documented upgrade path for a later phase. Allowlist under this option: MP4 family with H.264 video plus AAC or MP3 audio, or WebM family with VP8/VP9 video plus Opus or Vorbis audio, audio optional; HEVC and AV1 excluded because their browser support is hardware-dependent.
+
+**Decision:** _[pending]_
+
+---
+
 ## Decision Dependencies
 
 - **TD-03** presupposes TD-02 — the completion signal only makes sense once the upload protocol is fixed (and is near-forced by Option A).
@@ -498,6 +535,7 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 - **TD-13** presupposes TD-02 — the abstraction's shape is determined by whether presigning is part of the contract.
 - **TD-06** presupposes TD-04 — how FFmpeg is invoked depends on how the binary reaches the image.
 - **TD-07** and **TD-08** presuppose TD-14 — the access gate on streaming and download is set there; the delivery mechanisms only carry it out.
+- **TD-15** presupposes TD-05 and TD-06 — the format check reuses the `ffprobe` result they produce — and feeds TD-10, whose deterministic-failure path carries the `UNSUPPORTED_FORMAT` rejection. It also bounds TD-07: streaming serves the stored file unchanged, so the formats accepted here are the formats played.
 
 ---
 
@@ -519,3 +557,4 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 | TD-12 | Backend | S3 Client Library and Endpoint Configuration | A (`@aws-sdk/client-s3` + `s3-request-presigner`) | _[pending]_ |
 | TD-13 | Backend | Storage Abstraction and Test Strategy | A (S3-only against Compose MinIO) | _[pending]_ |
 | TD-14 | Backend | Authorization Model for Video Endpoints | A (Open consumption, closed production; download authenticated) | _[pending]_ |
+| TD-15 | Backend | Accepted Input Formats and Browser Playback Compatibility | B (Allowlist declared at upload start, verified by `ffprobe`) | _[pending]_ |
