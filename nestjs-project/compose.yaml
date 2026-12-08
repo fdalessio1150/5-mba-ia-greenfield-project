@@ -12,6 +12,28 @@ services:
         condition: service_healthy
       mailpit:
         condition: service_started
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  # Video worker (TD-04): same image and code as the API, separate process
+  # without HTTP (no ports) that consumes the `videos` queue. It reads the
+  # same `.env` in-process, like the API.
+  nestjs-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    command: ["npm", "run", "start:worker:dev"]
+    volumes:
+      - .:/home/node/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   db:
     image: postgres:17
@@ -33,4 +55,45 @@ services:
       - "1025:1025"
       - "8025:8025"
 
+  # Object storage (TD-11, TD-13). MinIO stopped publishing community images;
+  # Chainguard builds MinIO from source. The free tier only serves `latest`,
+  # so images are pinned by digest for reproducible builds.
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:3afa53f93cbc0f3301d3d0fb455a66462b0195f0010d587c2f589dcec0a6627e
+    command: ["server", "/data", "--console-address", ":9001"]
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      - MINIO_ROOT_USER=streamtube
+      - MINIO_ROOT_PASSWORD=streamtube-secret
+    volumes:
+      - minio-data:/data
 
+  # One-shot: creates the buckets and the thumbnails GetObject-only policy.
+  # The server image has no shell, so readiness is a retry loop here.
+  minio-init:
+    image: cgr.dev/chainguard/minio-client@sha256:8bc2a8d452d57c959ef87cf3211ecbeabde8ed398da9c481f98463e642a1ff8e
+    entrypoint: ["/bin/sh", "/init/init.sh"]
+    environment:
+      - MINIO_ROOT_USER=streamtube
+      - MINIO_ROOT_PASSWORD=streamtube-secret
+      - MC_CONFIG_DIR=/tmp/.mc
+    volumes:
+      - ./docker/minio:/init:ro
+    depends_on:
+      - minio
+
+  # Job queue backend for BullMQ (TD-01).
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  minio-data:

@@ -128,4 +128,60 @@ describe('exportSpec (integration)', () => {
       }
     }
   });
+  it('documents the 8 video operations with their response codes', () => {
+    const paths = document.paths as Record<
+      string,
+      Record<string, Record<string, unknown>>
+    >;
+    const videoOperations = [
+      { method: 'post', path: '/videos', codes: ['201', '400', '401'] },
+      {
+        method: 'get',
+        path: '/videos/{public_id}/upload',
+        codes: ['200', '401', '404', '409'],
+      },
+      {
+        method: 'post',
+        path: '/videos/{public_id}/upload/complete',
+        codes: ['202', '401', '404', '409'],
+      },
+      {
+        method: 'get',
+        path: '/videos/{public_id}/status',
+        codes: ['200', '401', '404'],
+      },
+      { method: 'get', path: '/videos/{public_id}', codes: ['200', '404'] },
+      {
+        method: 'get',
+        path: '/videos/{public_id}/stream',
+        codes: ['302', '404'],
+      },
+      {
+        method: 'get',
+        path: '/videos/{public_id}/download',
+        codes: ['302', '401', '404'],
+      },
+      {
+        method: 'delete',
+        path: '/videos/{public_id}',
+        codes: ['204', '401', '404'],
+      },
+    ];
+
+    const documented = Object.entries(paths)
+      .filter(([path]) => path.startsWith('/videos'))
+      .flatMap(([path, methods]) =>
+        Object.keys(methods).map((method) => `${method} ${path}`),
+      );
+    expect(documented.sort()).toEqual(
+      videoOperations.map(({ method, path }) => `${method} ${path}`).sort(),
+    );
+    for (const { method, path, codes } of videoOperations) {
+      const responses = paths[path][method].responses as Record<
+        string,
+        unknown
+      >;
+      expect(Object.keys(responses)).toEqual(expect.arrayContaining(codes));
+    }
+  });
 });

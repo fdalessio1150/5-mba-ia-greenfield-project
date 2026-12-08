@@ -1,0 +1,338 @@
+==========================================================================================
+ STREAMTUBE · FASE 03 — FLUXO DE PONTA A PONTA (upload → processamento → assistir/baixar)
+==========================================================================================
+
+Legenda das marcações:
+  [TD-xx]   decidido no documento de decisões (docs/decisions/technical-decisions-phase-03-videos.md)
+  [PLANO]   detalhe que será fixado no plano (phase-03-videos.md: API Contracts, Error Catalog...)
+  [AMB-x]   pendência aberta, será respondida no /plan-resolve
+
+
+------------------------------------------------------------------------------------------
+ 0. ONDE ESTAMOS NO PROCESSO
+------------------------------------------------------------------------------------------
+
+  research ──▶ plan-context ──▶ plan-validate ◀──▶ plan-resolve ──▶ plan-build ──▶ implement
+  (FEITO:       (próximo)        (até "clean")      (pendências +     (plano com     (código +
+  15 TDs                                             library-refs)     SIs)           progress)
+  decididos)
+
+
+------------------------------------------------------------------------------------------
+ 1. QUEM PARTICIPA (todos sobem no Docker Compose)
+------------------------------------------------------------------------------------------
+
+  CLIENTE ......... quem envia/assiste. Nesta fase NÃO construímos o frontend: o papel de
+                    cliente é feito pelos testes e2e (e talvez um script de demonstração).
+  API (nestjs-api)  regras, login, dono do vídeo, assina URLs, confere o upload, enfileira.
+                    NUNCA carrega os bytes do vídeo.
+  POSTGRES (db) ... UMA linha por vídeo (as partes não vão para o banco). Tabela `videos`:
+                    id interno, canal dono, título, status, public_id,
+                    chaves no storage, uploadId, plano de partes, duração, metadados, erro.
+  STORAGE (minio) . dois buckets, uma "pasta" por canal e por vídeo [TD-11]:
+                      videos (PRIVADO, só por URL assinada)
+                      └── <id-canal>/<id-video>/original
+                      thumbnails (leitura pública de arquivo, SEM listagem)
+                      └── <id-canal>/<id-video>/thumbnail.jpg
+                    No S3 "pasta" é só prefixo no nome. Não existe bucket de upload:
+                    durante o upload as partes ficam numa área interna do storage
+                    (presas ao uploadId) e no "complete" viram um arquivo só.
+  REDIS (redis) ... guarda a fila de jobs. O BullMQ é a biblioteca que usa o Redis
+                    como fila [TD-01].
+  WORKER .......... mesmo código e mesma imagem da API, mas sobe só o módulo do worker,
+  (video-worker)    sem servidor HTTP [TD-04]. Tem FFmpeg instalado. Consome a fila.
+
+
+------------------------------------------------------------------------------------------
+ 2. VISÃO GERAL EM 5 ETAPAS
+------------------------------------------------------------------------------------------
+
+  ETAPA 1  PREPARAÇÃO      Cliente ─▶ API             "quero enviar um vídeo"
+  ETAPA 2  TRANSFERÊNCIA   Cliente ─▶ Storage          os pedaços (a API não vê)
+  ETAPA 3  FECHAMENTO      Cliente ─▶ API ─▶ Storage   "terminei" → API confere e monta
+  ETAPA 4  PROCESSAMENTO   API ─▶ Fila ─▶ Worker       metadados + thumbnail (segundo plano)
+  ETAPA 5  CONSUMO         Qualquer um ─▶ API ─▶ Storage  ver / assistir / baixar
+
+  Status do vídeo ao longo das etapas [TD-10]:
+
+      ETAPA 1          ETAPA 3              ETAPA 4
+    ┌─────────┐  complete ok  ┌────────────┐  sucesso   ┌─────────┐
+    │  draft  │──────────────▶│ processing │───────────▶│  ready  │ ← só aqui é público
+    └─────────┘               └────────────┘            └─────────┘
+         │                          │
+         │ abandonado               │ falha definitiva / tentativas esgotadas
+         ▼                          ▼
+    (varredura apaga)          ┌─────────┐
+                               │  error  │ + error_reason (ex.: UNSUPPORTED_FORMAT)
+                               └─────────┘
+
+
+------------------------------------------------------------------------------------------
+ 3. ETAPA 1 — PREPARAÇÃO  (POST /videos)
+------------------------------------------------------------------------------------------
+
+  Cliente envia: título, tamanho do arquivo, tipo (ex.: "video/mp4").
+
+  API faz, em ordem:
+   1. Confere login (JWT) e descobre o canal do usuário.               [TD-14]
+   2. Valida: tamanho ≤ 10GB; tipo ∈ {video/mp4, video/webm}.          [TD-15]
+   3. Gera o public_id: token curto e aleatório (ex.: "aB3xY9kQ_2").   [TD-09]
+   4. Define a chave do arquivo a partir do id interno, nunca do nome
+      ou do título que o usuário enviou.                               [TD-11]
+   5. Pede ao storage: "vou receber um upload em partes", já com o
+      Content-Type. O storage devolve um uploadId (número de protocolo
+      desse upload).                                                   [TD-02]
+   6. Calcula o plano: partes de 64MB → 10GB = 160 partes.             [TD-02]
+   7. Grava a linha: status = draft, uploadId, plano de partes.        [TD-10]
+   8. Assina uma URL por parte. Cada URL já carrega o uploadId e o
+      número da parte, e vale por tempo limitado.                      [TD-02/TD-12]
+   9. Responde: public_id, tamanho da parte, total de partes, URLs.
+
+  O que pode dar errado:
+   ✗ Sem login ................................. 401
+   ✗ Dados inválidos (título vazio etc.) ....... 400 (ValidationPipe global)
+   ✗ Arquivo > 10GB ............................ recusado aqui, antes de qualquer byte subir   [PLANO: código]
+   ✗ Tipo não permitido (ex.: video/x-matroska)  recusado aqui                                 [PLANO: código]
+   ✗ public_id repetido (raríssimo) ............ o banco recusa (UNIQUE, erro 23505), a API
+                                                 gera outro e tenta de novo; o cliente nem
+                                                 percebe                                       [TD-09]
+   ✗ Storage fora do ar ........................ erro 5xx; o plano precisa garantir que não
+                                                 sobra linha draft sem uploadId               [PLANO]
+   ✗ Muitas requisições ........................ limite do throttler (herdado: 10/min)         [TD-14]
+
+
+------------------------------------------------------------------------------------------
+ 4. ETAPA 2 — TRANSFERÊNCIA  (cliente ─▶ storage, direto)
+------------------------------------------------------------------------------------------
+
+  Cliente, para cada parte N (em qualquer ordem, pode ser em paralelo):
+   1. Corta o arquivo: parte N = do byte (N−1)×64MB até N×64MB−1 (a última sai menor).
+      Não há conversão nem formato: são só fatias de bytes.
+   2. Calcula o checksum daquele pedaço.
+   3. Faz PUT do pedaço na URL assinada da parte N, junto com o checksum.
+   4. O storage confere o checksum. Se bater, grava a parte e responde 200.
+
+  O cliente NÃO precisa guardar nada (nem ETag): quem sabe o que chegou é o storage.
+
+  Retomada (a conexão caiu, o navegador fechou, as URLs expiraram):
+   1. Cliente pergunta à API: "quais partes já chegaram?"              [TD-02]
+      (endpoint de partes; o nome exato fica no plano)                 [PLANO]
+   2. A API consulta o STORAGE (ListParts), não o cliente, e devolve:
+      as partes recebidas + URLs novas para as que faltam (paginado).
+   3. O cliente envia só as que faltam e segue para a Etapa 3.
+
+  O que pode dar errado:
+   ✗ Conexão cai no meio da parte 100 ......... partes 1–99 ficam no storage; retomada acima
+   ✗ Pedaço corrompido no caminho ............. storage recusa (BadDigest); reenvia só ele
+   ✗ URL assinada expirou ..................... storage recusa (403); pede URLs novas à API
+   ✗ Cliente some e nunca volta ............... vídeo fica draft; a VARREDURA (seção 8)
+                                                cancela o upload e apaga a linha            [TD-10]
+   ✗ Cliente manda uma parte com tamanho errado  o storage aceita, mas a Etapa 3 pega
+   ✗ Muitas consultas de retomada ............. rota com limite de requisições elevado      [TD-14]
+
+
+------------------------------------------------------------------------------------------
+ 5. ETAPA 3 — FECHAMENTO  (POST /videos/:public_id/upload/complete)
+------------------------------------------------------------------------------------------
+
+  O "terminei" do cliente é um PEDIDO, não um fato. A API confere tudo no storage.   [TD-03]
+
+  API faz, em ordem:
+   1. Confere login e se o usuário é dono do vídeo.                    [TD-14]
+   2. Idempotência: se já está processing/ready → responde 202 e não
+      enfileira de novo.                                               [TD-03]
+   3. Lê as partes NO STORAGE (ListParts) e compara com o plano da
+      Etapa 1: todas presentes? cada uma com 64MB (exceto a última)?
+      a soma bate com o tamanho declarado?
+   4. Se algo não bater → recusa e diz quais partes estão erradas.
+      O vídeo continua draft e o upload continua aberto: o cliente
+      reenvia só essas partes e chama complete de novo.
+   5. Se bater → manda o storage montar o arquivo
+      (CompleteMultipartUpload, usando os ETags que o próprio storage
+      informou).
+   6. Lê o tamanho real do arquivo montado (HeadObject) e confere.
+   7. Muda o status para processing.
+   8. Coloca na fila: "processar vídeo X" (o id do job é o id do vídeo,
+      então o mesmo vídeo nunca entra duas vezes).                     [TD-01]
+   9. Responde 202 (aceito; o processamento segue em segundo plano).
+
+  O que pode dar errado:
+   ✗ Não é o dono ............................. 404, nunca 403 (não revela que o vídeo existe)  [TD-14]
+   ✗ Partes faltando ou de tamanho errado ...... recusa com a lista; continua draft             [PLANO: código]
+   ✗ Storage recusa montar (InvalidPart) ...... recusa; continua draft
+   ✗ "complete" chamado duas vezes ............ a 2ª responde 202 sem efeito (idempotente)
+   ✗ API cai DEPOIS de gravar processing e
+     ANTES de enfileirar ...................... vídeo fica preso em processing; a VARREDURA
+                                                reenfileira (é o custo de usar o Redis
+                                                fora da transação do Postgres)               [TD-01/TD-10]
+   ✗ Redis fora do ar ......................... mesmo caso acima: a varredura resolve depois
+
+
+------------------------------------------------------------------------------------------
+ 6. ETAPA 4 — PROCESSAMENTO  (worker, em segundo plano)
+------------------------------------------------------------------------------------------
+
+  Worker (BullMQ) pega o job "processar vídeo X":
+   1. Carrega a linha do vídeo.
+   2. Assina uma URL interna e temporária para ler o arquivo no storage.  [TD-05]
+   3. Roda o ffprobe NESSA URL. O ffprobe pede só os trechos de que
+      precisa (alguns MB), com requisições de range. Não baixa 10GB e
+      não usa disco local.                                              [TD-05]
+   4. Confere o formato real contra a lista permitida:                  [TD-15]
+        MP4  + vídeo H.264   + áudio AAC/MP3 (ou sem áudio)
+        WebM + vídeo VP8/VP9 + áudio Opus/Vorbis (ou sem áudio)
+   5. Extrai a duração e os metadados.                                  [AMB-1: quais campos]
+   6. Gera o thumbnail: o ffmpeg tira 1 frame e o devolve em memória,
+      sem arquivo temporário.                                           [AMB-2: qual frame]
+   7. Grava o thumbnail no bucket público de thumbnails.                [TD-11]
+   8. Atualiza a linha: status = ready, duração, metadados, chave do thumbnail.
+
+  O FFmpeg é chamado por um wrapper nosso (execFile, sem shell, logo
+  sem injeção de comando pelo nome do arquivo).                         [TD-06]
+
+  O que pode dar errado — dois tipos de falha:                          [TD-10]
+
+   FALHA DEFINITIVA (repetir não adianta → error na hora, SEM nova tentativa):
+   ✗ Arquivo corrompido / ffprobe não lê ...... error + error_reason
+   ✗ Formato fora da lista (MKV, AVI, HEVC...) . error + UNSUPPORTED_FORMAT                     [TD-15]
+   ✗ Arquivo sem trilha de vídeo .............. error (forma exata no AMB-2)                    [AMB-2]
+
+   FALHA PASSAGEIRA (pode dar certo depois → nova tentativa com espera crescente):
+   ✗ Storage respondeu 5xx / rede oscilou ..... a fila tenta de novo (backoff)                  [TD-01]
+   ✗ Tentativas esgotadas ..................... o job vai para a lista de falhas (DLQ) e um
+                                                listener final marca o vídeo como error       [TD-10]
+
+   OUTROS:
+   ✗ Worker cai no meio de um job ............. o BullMQ detecta o job travado e entrega de
+                                                novo; reprocessar é seguro (mesmo thumbnail,
+                                                mesma linha)
+   ✗ Worker fora do ar ........................ os jobs esperam no Redis; nada se perde
+   ✗ Vídeo que ficou em processing sem job .... a VARREDURA reenfileira (seção 8)
+
+
+------------------------------------------------------------------------------------------
+ 7. ETAPA 5 — CONSUMO  (assistir, ver, baixar)
+------------------------------------------------------------------------------------------
+
+  Regras de acesso [TD-14] — consumo aberto, produção fechada:
+  ┌───────────────────────────────────────────┬───────────────────────────────┐
+  │ Rota                                      │ Quem pode                     │
+  ├───────────────────────────────────────────┼───────────────────────────────┤
+  │ POST /videos                              │ logado (cria no próprio canal)│
+  │ (endpoint de partes / retomada)           │ logado + dono                 │
+  │ POST /videos/:public_id/upload/complete   │ logado + dono                 │
+  │ GET  /videos/:public_id/status            │ logado + dono                 │
+  │ DELETE /videos/:id                        │ logado + dono  [AMB-3: entra  │
+  │                                           │  nesta fase ou na Fase 04?]   │
+  │ GET  /videos/:public_id      (só ready)   │ QUALQUER UM, sem login        │
+  │ GET  /videos/:public_id/stream            │ QUALQUER UM, sem login        │
+  │ GET  /videos/:public_id/download          │ logado (não precisa ser dono) │
+  │ thumbnail (URL fixa do bucket público)    │ QUALQUER UM                   │
+  └───────────────────────────────────────────┴───────────────────────────────┘
+  Vídeo de outro canal, ou que ainda não está ready na rota pública → 404.
+
+  ASSISTIR (streaming) [TD-07]:
+   1. GET /videos/:public_id/stream → a API responde 302 para uma URL assinada
+      e temporária do bucket de vídeos.
+   2. O player segue o redirect e pede pedaços ao storage (header Range).
+   3. O storage responde 206 Partial Content: o vídeo começa a tocar sem baixar
+      o arquivo inteiro. A API fica fora do tráfego pesado.
+
+  BAIXAR [TD-08]:
+   1. GET /videos/:public_id/download (logado) → 302 para uma URL assinada com
+      "salvar como arquivo" e o nome do arquivo (limpo de caracteres perigosos).
+   2. O navegador baixa direto do storage.
+
+  O que pode dar errado:
+   ✗ Vídeo ainda não está ready ............... 404 nas rotas públicas
+   ✗ URL assinada expira no meio do vídeo ..... o storage passa a recusar; o player precisa
+                                                pedir /stream de novo (cuidado da fase de
+                                                frontend)
+   ✗ Alguém repassa a URL assinada ............ ela funciona até expirar ("capability URL").
+                                                Por isso o login no download é uma trava de
+                                                produto, não uma barreira criptográfica:
+                                                registrado de propósito no plano           [TD-14]
+   ✗ Muitas requisições de stream ............. rota sem throttler (@SkipThrottle)              [TD-14]
+
+
+------------------------------------------------------------------------------------------
+ 8. VARREDURA DE RECONCILIAÇÃO  (rede de segurança)                    [TD-10]
+------------------------------------------------------------------------------------------
+
+  Uma tarefa periódica fecha os buracos que nenhum cliente fecha:
+   • draft abandonado há muito tempo → cancela o upload no storage (senão as partes
+     ficam ocupando espaço para sempre) e apaga a linha. O MinIO não faz isso
+     sozinho (não suporta a regra de cancelar upload incompleto), por isso o
+     uploadId fica guardado na linha.
+   • processing sem job na fila (a API caiu entre gravar e enfileirar) → reenfileira.
+   • apaga o original de vídeo em error por falha passageira, depois de N dias. [TD-16]
+   • tenta de novo qualquer exclusão de arquivo que tenha falhado.             [TD-16]
+  Frequência e prazos: [PLANO].
+  É o primeiro item a cortar se a fase apertar; nesse caso os dois buracos viram
+  limitações documentadas, não bugs silenciosos.
+
+
+------------------------------------------------------------------------------------------
+ 8b. RETENÇÃO E LIMPEZA DO STORAGE                                      [TD-16]
+------------------------------------------------------------------------------------------
+
+  Destino de cada arquivo:
+   • upload abandonado ........ varredura cancela o upload e apaga a linha
+   • error por falha DEFINITIVA (formato recusado, ilegível)
+                                → worker apaga o original NA HORA (nunca vai tocar);
+                                  a linha fica com o motivo, para o dono ver
+   • error por falha passageira (tentativas esgotadas)
+                                → original guardado por N dias (reprocessar pode dar
+                                  certo); depois a varredura apaga
+   • vídeo excluído ........... apaga a pasta <id-canal>/<id-video>/ nos dois buckets
+                                [AMB-3: se excluir entra nesta fase]
+   • vídeo ready .............. fica para sempre (é o conteúdo do produto)
+  N dias e intervalo da varredura: [PLANO].
+  Motivo: project-plan §4 — "planejar o crescimento e os custos de armazenamento
+  desde o início".
+
+
+------------------------------------------------------------------------------------------
+ 9. TABELA-RESUMO — O QUE PODE DAR ERRADO E ONDE É PEGO
+------------------------------------------------------------------------------------------
+
+  Problema                           Quem detecta        Quando     Resultado
+  ─────────────────────────────────  ──────────────────  ─────────  ────────────────────────
+  > 10GB / tipo não permitido        API                 Etapa 1    recusado, nada sobe
+  Pedaço corrompido no envio         Storage (checksum)  Etapa 2    reenvia só aquele pedaço
+  Conexão caiu / URL expirou         Cliente + API       Etapa 2    retoma do que falta
+  Parte faltando ou tamanho errado   API (ListParts)     Etapa 3    recusa, continua draft
+  Cliente sumiu                      Varredura           depois     upload cancelado, linha apagada
+  API caiu antes de enfileirar       Varredura           depois     reenfileirado
+  Arquivo não é vídeo legível        Worker (ffprobe)    Etapa 4    error, sem nova tentativa,
+                                                                    original apagado na hora
+  Formato que o navegador não toca   Worker (ffprobe)    Etapa 4    error UNSUPPORTED_FORMAT,
+                                                                    original apagado na hora
+  Storage/rede instável              Fila (BullMQ)       Etapa 4    nova tentativa com backoff
+  Tentativas esgotadas               Listener final      Etapa 4    error; original apagado
+                                                                    pela varredura após N dias
+  Exclusão de arquivo falhou         Varredura           depois     tenta de novo
+  Alguém tenta listar thumbnails     Storage (política)  qualquer   recusado (só lê por nome)
+  Vídeo de outro canal               API                 qualquer   404
+  Vídeo estragado "por dentro"       ninguém             —          fora do escopo: exigiria
+  (frames danificados no meio)                                      decodificar os 10GB
+
+
+------------------------------------------------------------------------------------------
+ 10. AINDA ABERTO (será perguntado no /plan-resolve)
+------------------------------------------------------------------------------------------
+
+  AMB-1  Quais metadados extrair e gravar além da duração (resolução, codec, fps...).
+  AMB-2  Qual frame vira thumbnail, e o que fazer com vídeo muito curto ou sem trilha de vídeo.
+  AMB-3  Fronteira com a Fase 04: "ready" já é público aqui ou depende de publicação?
+         Excluir e editar entram nesta fase?
+
+
+------------------------------------------------------------------------------------------
+ 11. FORA DO ESCOPO DESTA FASE
+------------------------------------------------------------------------------------------
+
+  • Frontend (o desafio é só backend). Fica mapeado: o cliente de upload (bibliotecas como
+    o Uppy fecham o upload direto no storage, e o nosso desenho fecha pela API: adaptar lá).
+  • Converter vídeo (transcodificação), HLS, múltiplas qualidades.
+  • Publicação / visibilidade pública ou não listada, thumbnail customizada (Fase 04).

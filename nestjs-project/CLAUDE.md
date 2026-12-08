@@ -13,6 +13,10 @@ docker compose ps   # all services must show status "running"
 Then verify each infrastructure service is actually ready to accept connections — not just running:
 
 - **PostgreSQL:** `docker compose exec db pg_isready -U streamtube` — expect `accepting connections`
+- **Redis:** `docker compose exec redis redis-cli ping` — expect `PONG`
+- **MinIO:** `docker compose ps -a minio-init` — expect `Exited (0)` (it creates the buckets and exits; the MinIO image has no shell for a healthcheck)
+
+`docker compose up -d` also starts `nestjs-worker` (it runs `npm run start:worker:dev`). The worker has no HTTP port and only consumes the `videos` queue; it is not the "application server" the rule below refers to.
 
 Only start the NestJS dev server (`npm run start:dev`) when the user **explicitly** asks to run the application — never as part of "start the environment".
 
@@ -33,7 +37,11 @@ docker compose exec nestjs-api npm run start:dev
 
 Services:
 - `nestjs-api` — NestJS API, port `3000`
+- `nestjs-worker` — video worker: same image and code as the API, second entry point (`src/worker.main.ts`), no ports
 - `db` — PostgreSQL 17, port `5432`, database `streamtube`, user/password `streamtube`
+- `redis` — Redis 8, port `6379`, backend of the BullMQ queue `videos`
+- `minio` — S3-compatible object storage, API port `9000`, console `9001`, user `streamtube` / password `streamtube-secret`. The image comes from Chainguard (MinIO stopped publishing community images), pinned by digest; it has no shell
+- `minio-init` — one-shot: creates the `videos` and `thumbnails` buckets and the public read policy on `thumbnails` (`docker/minio/init.sh`), then exits
 
 All verification and teardown commands run on the **host machine**:
 
@@ -62,11 +70,13 @@ docker compose down
 npm run start:dev                        # Dev server with hot-reload
 npm run build                            # Compile to dist/
 npm run start:prod                       # Run compiled build
+npm run start:worker:dev                 # Video worker with hot-reload (what the `nestjs-worker` service runs)
+npm run start:worker                     # Run the compiled worker (dist/worker.main)
 
-npm test                                 # Unit tests
+npm test                                 # Unit + integration tests (the script already passes --runInBand)
 npm run test:watch                       # Unit tests in watch mode
 npm run test:cov                         # Coverage report
-npm run test:e2e                         # End-to-end tests (always with --runInBand)
+npm run test:e2e                         # End-to-end tests (the script already passes --runInBand)
 
 npx tsc --noEmit                         # Type-check (required before declaring a task done)
 npm run lint                             # ESLint with auto-fix
@@ -87,11 +97,13 @@ curl http://localhost:3000
 Integration and e2e suites share a single test database. They **must** be run with `--runInBand`:
 
 ```bash
-docker compose exec nestjs-api npm test -- --runInBand
-docker compose exec nestjs-api npm run test:e2e   # already configured
+docker compose exec nestjs-api npm test           # --runInBand is in the script
+docker compose exec nestjs-api npm run test:e2e   # --runInBand is in the script
 ```
 
 Parallel execution causes FK violations, deadlocks, and cross-suite contamination because suites truncate or seed shared tables concurrently.
+
+Integration and e2e suites also use the Compose `minio` and `redis` services and the `ffmpeg`/`ffprobe` installed in the dev image — there is no local-filesystem storage driver or in-memory queue. Storage tests work under a unique key prefix and remove it afterwards (`src/test/storage.ts`). `src/test/setup-env.ts` sets `QUEUE_PREFIX=test` in every Jest config, so the running `nestjs-worker` (prefix `bull`) never takes the jobs a test enqueues.
 
 During active development, run only the tests related to the file being changed (`npm test -- path/to/file.spec.ts`). Before declaring a task done, run the full suite — see the global `CLAUDE.md` → "Definition of Done (Technical)".
 
@@ -148,6 +160,21 @@ NestJS with standard module structure. Source lives in `src/`, compiled output i
 
 - Each domain feature gets its own module (e.g., `UsersModule`, `VideosModule`) registered in `AppModule`
 - Controllers handle HTTP routing; Services hold business logic; both are scoped to their module
+- Two entry points share the code: `src/main.ts` (HTTP API, `AppModule`) and `src/worker.main.ts` (video worker, `WorkerModule`, application context without HTTP). Both build their config and TypeORM options from `src/config/config-module.options.ts` and `src/database/typeorm-options.ts`
+
+Video modules:
+
+| Module | Responsibility | Loaded by |
+|---|---|---|
+| `storage` | S3 client for MinIO/S3: multipart upload, presigned URLs, object and prefix deletes | API, worker |
+| `queue` | BullMQ connection (`QUEUE_HOST`, `QUEUE_PORT`, `QUEUE_PREFIX`) | API, worker |
+| `video-jobs` | the `videos` queue and its producer (`process-video`, `cleanup-video`, `reconcile-videos` scheduler) | API, worker |
+| `videos` | `/videos` routes: upload, status, details, stream, download, delete | API |
+| `video-processing` | ffprobe validation, thumbnail, metadata, `ready`/`error` transitions | worker |
+| `video-maintenance` | `cleanup-video` (removes a deleted video's files and row) and the `reconcile-videos` sweep (orphan drafts, stuck processing, old failed originals, stalled deletes) | worker |
+| `worker` | `WorkerModule` and the BullMQ processor that routes each job | worker |
+
+Storage lifecycle rules (production option): S3 and MinIO can expire objects by prefix or tag (in MinIO, `mc ilm rule add --expire-days`), which could replace part of the sweep's purge of old failed originals. MinIO does not support `AbortIncompleteMultipartUpload` and applies rules through a background scanner that may run late, so in this project the `reconcile-videos` sweep stays the mechanism. Revisit when deploying to S3.
 
 ## Code Conventions
 
