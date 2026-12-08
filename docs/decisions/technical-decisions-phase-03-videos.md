@@ -76,6 +76,7 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 
 **Revisions:**
 - 2026-12-06 — Retry parameters fixed for the plan: 3 attempts with exponential backoff starting at 5 s (`attempts: 3`, `backoff: { type: 'exponential', delay: 5000 }`), env-configurable with Joi defaults. Deterministic failures still skip retries per TD-10 (i). Rationale: plan parameter set accepted by the project owner at `/plan-build`.
+- 2026-12-08 — Lost-job window bounded by a visible failure, no longer closed by the sweep: a job lost between committing `processing` and enqueueing is recovered if the client retries `complete`; otherwise the TD-10 sweep marks the video `error`/`PROCESSING_FAILED` after 30 min instead of re-enqueueing it. Decision A unchanged. Rationale: stuck `processing` videos are no longer re-enqueued, to avoid an infinite loop on a file that kills the worker (see the 2026-12-08 revision of TD-10 (iv)). (Resolves IC-1 of the phase validation.)
 
 ---
 
@@ -385,6 +386,7 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 
 **Revisions:**
 - 2026-12-06 — Boundary with Phase 04: `status` carries only the processing lifecycle; `draft` is the challenge's "rascunho" (pre-registered, upload not finished). Phase 04's draft→publication flow and public/unlisted visibility will live in a separate field, never as new values of `status`; the varchar + check note in (iii) applies to the lifecycle only. Rationale: Phase 04 is outside this challenge, and keeping the two axes apart avoids overloading the word "rascunho". (Resolves AMB-3 of the phase validation.)
+- 2026-12-08 — (iv) revised: a `processing` row stranded for 30 min with no pending `process-video` job (waiting/delayed/active) is marked `error` with `PROCESSING_FAILED` instead of being re-enqueued; the original is kept and purged after the 7-day retention like any non-deterministic failure (TD-16). Rationale: a file that kills the worker before it can mark the video would otherwise loop forever through re-enqueues. Trade-off accepted: a job lost between committing `processing` and enqueueing is still recovered if the client retries `complete` (it re-enqueues; a duplicate `jobId` is ignored), but once the sweep runs the video ends in `error` instead of being recovered — the sweep now bounds TD-01 Option A's lost-job window with a visible failure rather than closing it. Decided by the project owner during `/implement` of SI-03.17.
 
 ---
 
@@ -594,6 +596,7 @@ These are fixed inputs given by the project's own documents, recorded so a reade
 
 **Revisions:**
 - 2026-12-06 — Sweep parameters fixed for the plan: the sweep runs every 15 min; a `draft` without `complete` for 24 h is an orphan (multipart aborted, row removed); a `processing` row with no job for 30 min is re-enqueued; the original of a transient-exhausted failure is kept 7 days, then deleted. All values env-configurable with Joi defaults. Rationale: plan parameter set accepted by the project owner at `/plan-build`.
+- 2026-12-08 — Stuck-processing parameter changed: a `processing` row with no pending job for 30 min is no longer re-enqueued; it is marked `error` with `PROCESSING_FAILED`, and its original follows the 7-day retention of transient-exhausted failures. The other sweep parameters (15 min interval, 24 h orphan draft, 7-day retention) are unchanged. Rationale: see the 2026-12-08 revision of TD-10 (iv) — a file that kills the worker would otherwise loop through re-enqueues.
 
 ---
 

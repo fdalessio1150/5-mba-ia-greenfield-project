@@ -3,9 +3,9 @@ kind: phase
 name: phase-03-videos
 test_specs_aware: true
 sources_mtime:
-  docs/phases/phase-03-videos/context.md: "2026-12-06T17:46:25-03:00"
-  docs/phases/phase-03-videos/library-refs.md: "2026-12-06T17:46:25-03:00"
-  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-06T17:46:16-03:00"
+  docs/phases/phase-03-videos/context.md: "2026-12-08T10:20:20-03:00"
+  docs/phases/phase-03-videos/library-refs.md: "2026-12-08T10:20:20-03:00"
+  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-08T10:18:44-03:00"
   docs/decisions/technical-decisions-openapi-docs-nestjs.md: "2026-11-09T19:58:23-03:00"
 ---
 
@@ -691,6 +691,33 @@ Deliver, in `nestjs-project/`, upload de vídeos de até 10GB sem impacto na per
 
 ---
 
+### SI-03.19 (amendment of SI-03.17) — Varredura: `processing` preso vira `error` com `PROCESSING_FAILED`
+
+**Description:** Emenda do SI-03.17 conforme as revisões de 2026-12-08 de `phase-03-videos/TD-10` (iv), `phase-03-videos/TD-16` e `phase-03-videos/TD-01`. A passada 2 da varredura não reenfileira mais um vídeo preso em `processing`: depois de 30 min sem job `process-video` pendente, o vídeo vai para `error` com `PROCESSING_FAILED` e mantém o original, que a passada 3 apaga após 7 dias. Evita que um arquivo que derruba o worker entre em loop de reenfileiramento. Um job perdido entre gravar `processing` e enfileirar ainda se recupera se o cliente repetir o `complete`. O comportamento já foi implementado durante o SI-03.17 (desvio registrado no `progress.md`); este SI registra a mudança no plano e confere o código.
+
+**Technical actions:**
+
+1. Em `VideoJobsProducer`, expor `hasPendingJob(jobId)`: `true` quando existe job com esse id em `waiting`, `delayed` ou `active`; `requeue` reutiliza a mesma checagem.
+2. Em `VideoReconciliationService`, a passada 2 seleciona `status = 'processing'` com `status_changed_at` anterior a `now - VIDEO_STUCK_PROCESSING_MINUTES` e, para cada vídeo sem job pendente (`hasPendingJob(processJobId(id))` falso), chama `VideoProcessingService.markFailed(id, 'PROCESSING_FAILED')`. Nenhum job é adicionado. O resumo da varredura troca `processingRequeued` por `stuckProcessingFailed`. Fonte: `### Events/Messages → reconcile-videos` (passada 2), `phase-03-videos/TD-10` (iv), `phase-03-videos/TD-16`.
+3. `VideoMaintenanceModule` importa `VideoProcessingModule`: `markFailed` é o único ponto que leva um vídeo a `error`.
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `VideoReconciliationService` | Integration (DB + MinIO + Redis), com `status_changed_at` retroativo: `processing` de 31 min sem job vira `error`/`PROCESSING_FAILED`, mantém o original e o `storage_key`, e nenhum job é adicionado; com job pendente fica intocado | `src/video-maintenance/video-reconciliation.service.integration-spec.ts` |
+
+**Dependencies:** SI-03.17 (varredura de reconciliação)
+
+**Acceptance criteria:**
+
+- Um vídeo em `processing` há mais de 30 min sem job `process-video` pendente termina em `error` com `error_reason = 'PROCESSING_FAILED'`, com o original e o `storage_key` preservados, e a fila não ganha job novo
+- Um vídeo em `processing` há mais de 30 min com job pendente (`waiting`/`delayed`/`active`) não é alterado
+- O original desse vídeo segue a retenção de 7 dias da passada 3
+- Repetir `POST /videos/:public_id/upload/complete` num vídeo em `processing` enfileira `process-video` de novo (um `jobId` duplicado é ignorado)
+
+---
+
 ## Technical Specifications
 
 ### Data Model
@@ -815,7 +842,7 @@ With at most 160 parts, one response carries every missing-part URL.
 2. `ListParts` from storage. Every part number from 1 to `part_count` must be present with its planned size: `part_size`, or `declared_size − (part_count − 1) × part_size` for the last part. Otherwise return 409 UPLOAD_INCOMPLETE naming the missing or wrong-sized parts. The video stays `draft`, so the client can resume.
 3. `CompleteMultipartUpload` with the part list (part numbers + ETags) read from storage.
 4. `HeadObject`: `ContentLength` must equal `declared_size`. If it does not, the video moves to `error` with `error_reason = 'UPLOAD_SIZE_MISMATCH'`, the original is deleted, and the response is 409 UPLOAD_SIZE_MISMATCH. Step 2 makes this unreachable unless storage misbehaves; TD-03 requires the confirmation.
-5. Conditional transition `draft → processing` (`UPDATE … WHERE status = 'draft'`), together with `upload_id = null` and `status_changed_at = now()`, then add `process-video` (`jobId` = video id). If the update affects 0 rows, a concurrent call already won: return 202 with the current status. If the enqueue fails after the commit, the error propagates (500); a retry of this endpoint (step 1) or the sweep re-enqueues.
+5. Conditional transition `draft → processing` (`UPDATE … WHERE status = 'draft'`), together with `upload_id = null` and `status_changed_at = now()`, then add `process-video` (`jobId` = video id). If the update affects 0 rows, a concurrent call already won: return 202 with the current status. If the enqueue fails after the commit, the error propagates (500); a retry of this endpoint (step 1) re-enqueues; otherwise the sweep marks the video `error`/`PROCESSING_FAILED` after 30 min (phase-03-videos/TD-10 (iv), revision 2026-12-08).
 
 **Error responses:**
 - 401: missing or invalid access token
@@ -947,7 +974,7 @@ Persisted on the row and exposed by `GET /videos/:public_id/status`; never retur
 | NO_VIDEO_STREAM | deterministic | `ffprobe` finds no video stream (cover art attached as a picture does not count) | Deleted immediately |
 | CORRUPT_FILE | deterministic | `ffprobe` cannot parse the input, the duration is missing or ≤ 0, or no frame can be extracted for the thumbnail | Deleted immediately |
 | UPLOAD_SIZE_MISMATCH | deterministic | Set by the API at upload complete (see above) | Deleted immediately |
-| PROCESSING_FAILED | transient, retries exhausted | A recognized storage 5xx, network error or timeout persisting through every attempt | Kept 7 days, then deleted by the sweep |
+| PROCESSING_FAILED | transient, retries exhausted | A recognized storage 5xx, network error or timeout persisting through every attempt, or a `processing` row stranded for 30 min with no pending job (marked by the sweep) | Kept 7 days, then deleted by the sweep |
 | UNKNOWN_PROCESSING_ERROR | transient, retries exhausted | An `ffprobe`/`ffmpeg` failure the classifier does not recognize, persisting through every attempt; the `stderr` in the worker log tells what happened | Kept 7 days, then deleted by the sweep |
 
 ### Events/Messages
@@ -1007,7 +1034,7 @@ All jobs go through a single BullMQ queue named `videos` on the Compose `redis` 
 **Producer:** the worker's scheduler. **Consumer:** the video processor in the worker.
 **Passes** (each one idempotent; thresholds are env-configurable with Joi defaults):
 1. **Orphan drafts:** `status = 'draft'` and `status_changed_at` older than 24 h → `AbortMultipartUpload`, then delete the row.
-2. **Stranded processing:** `status = 'processing'`, `status_changed_at` older than 30 min, and no waiting, delayed or active job with `jobId` = video id → remove the terminal job with that id, if any, and add `process-video` again.
+2. **Stranded processing:** `status = 'processing'`, `status_changed_at` older than 30 min, and no waiting, delayed or active job with `jobId` = video id → move to `error` with `PROCESSING_FAILED`; the original is kept (7-day retention, pass 3). No job is added, so a file that kills the worker cannot loop (phase-03-videos/TD-10 (iv), TD-16, revisions 2026-12-08).
 3. **Original retention:** `status = 'error'`, `storage_key` not null, and either a deterministic `error_reason` or `status_changed_at` older than 7 days → delete the original and set `storage_key = null`.
 4. **Stalled deletes:** `deleted_at` older than 30 min (`VIDEO_STUCK_CLEANUP_MINUTES`, its own variable), row still present, and no pending `cleanup-<videoId>` job → remove the terminal job, if any, and add `cleanup-video` again.
 
@@ -1033,6 +1060,7 @@ SI-03.1 (root — infra: MinIO, Redis, FFmpeg, config)
 │           └── SI-03.10 — depends on SI-03.6 + SI-03.9 (fila + serviço de processamento)
 │               ├── SI-03.15 — depends on SI-03.10 (processor do worker)
 │               └── SI-03.17 — depends on SI-03.10 + SI-03.15 (worker + VideoMaintenanceModule)
+│                   └── SI-03.19 — depends on SI-03.17 (emenda: passada 2 marca PROCESSING_FAILED)
 └── SI-03.6 — depends on SI-03.1 (Redis e config da fila)
 SI-03.3 (root — entidade Video + migration)
 SI-03.18 — depends on SI-03.1 … SI-03.17 (documenta o estado final)
@@ -1060,6 +1088,7 @@ SI-03.18 — depends on SI-03.1 … SI-03.17 (documenta o estado final)
 - [ ] SI-03.16 — Endpoint DELETE /videos/:public_id
 - [ ] SI-03.17 — Varredura de reconciliação (reconcile-videos)
 - [ ] SI-03.18 — Fechamento: documentação da IA, arquitetura e OpenAPI
+- [ ] SI-03.19 (amendment of SI-03.17) — Varredura: `processing` preso vira `error` com `PROCESSING_FAILED`
 
 **Full test suites:**
 

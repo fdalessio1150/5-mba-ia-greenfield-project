@@ -21,7 +21,7 @@ libs:
     context7_id: "/aws/aws-sdk-js-v3"
     fetched_at: "2026-12-06T18:10:00-03:00"
 sources_mtime:
-  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-06T17:46:16-03:00"
+  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-08T10:18:44-03:00"
 ---
 
 # phase-03-videos — Library References
@@ -38,7 +38,7 @@ Distilled docs for the libraries decided in this phase, pulled via Context7 on 2
 
 **Source:** `/nestjs/docs.nestjs.com` (Context7, High reputation) — `content/application/queues.md`. Maps to `phase-03-videos/TD-01` (A) and `TD-04` (worker entrypoint).
 
-**Compatibility (npm, 2026-12-06):** `@nestjs/bullmq@12.0.2` peers: `@nestjs/core` / `@nestjs/common` `^10 || ^11 || ^12`, `bullmq` `^3 || ^4 || ^5 || ^6`. The project runs `@nestjs/core ^11.0.1`, so 12.x is compatible. (`11.0.5` caps `bullmq` at `^5`; use 12.x to get BullMQ 6.)
+**Compatibility (npm, 2026-12-06, corrected during /implement SI-03.6):** use `@nestjs/bullmq@^11.0.5`. Its peers are `@nestjs/core` / `@nestjs/common` `^10 || ^11` and `bullmq` `^3 || ^4 || ^5 || ^6`, so it runs BullMQ 6 on the project's Nest 11, and it ships CommonJS. `12.x` (peers `^10 || ^11 || ^12`) is published as **ESM only** (`"type": "module"`, as is `@nestjs/bull-shared@12`), which the project's CommonJS Jest (ts-jest) cannot load. The earlier note claiming `11.0.5` capped `bullmq` at `^5` was wrong. Revisit 12.x when the project moves to Nest 12 or to ESM Jest.
 
 ### Root connection from ConfigService
 
@@ -97,7 +97,7 @@ export class InvoiceProcessor extends WorkerHost {
 
 **Source:** `/websites/bullmq_io` (Context7, High reputation) — docs.bullmq.io. Maps to `phase-03-videos/TD-01` (A), `TD-03` (idempotent enqueue), `TD-10` (retry semantics).
 
-**v5 → v6 breaking change seen in the served guide:** `Queue.resume()` is now asynchronous and must be awaited. BullMQ 6 also lists `pg`, `redis`, `ioredis` and `bullmq-otel` as **optional** peers (npm `peerDependenciesMeta`); this phase uses the Redis backend per TD-01.
+**v5 → v6 breaking change seen in the served guide:** `Queue.resume()` is now asynchronous and must be awaited. BullMQ 6 also lists `pg`, `redis`, `ioredis` and `bullmq-otel` as **optional** peers (npm `peerDependenciesMeta`); this phase uses the Redis backend per TD-01. Because the peer is optional, npm does not install it: add `ioredis` as a direct dependency, otherwise creating a `Queue` from connection options throws "BullMQ could not load the optional 'ioredis' package". Use `ioredis@^5` (5.11.1): it satisfies BullMQ's `>=5.0.0` and TypeORM 0.3.28's optional peer `^5.0.4`, which conflicts with `ioredis@6` (corrected during /implement SI-03.6).
 
 ### Retry with exponential backoff
 

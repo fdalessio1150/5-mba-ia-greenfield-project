@@ -4,9 +4,13 @@ name: phase-03-videos
 status: clean
 issue_count: 0
 sources_mtime:
-  docs/phases/phase-03-videos/context.md: "2026-12-06T17:46:25-03:00"
-  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-06T17:46:16-03:00"
+  docs/phases/phase-03-videos/context.md: "2026-12-08T10:20:20-03:00"
+  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-08T10:18:44-03:00"
 issues:
+  - id: IC-1
+    status: resolved
+    summary: "TD-01 says the sweep closes the lost-job window; TD-10 2026-12-08 says it bounds it"
+    resolved_by: phase-03-videos/TD-01
   - id: AMB-1
     status: resolved
     summary: "Which metadata 'extração de duração e metadados' must extract and persist"
@@ -116,6 +120,7 @@ _None._ _(UI Inventory deferred — check not applicable.)_
 
 ## Resolved Issues
 
+- **IC-1** _(resolved_by phase-03-videos/TD-01)_ — TD-01's claim that the sweep closes the lost-job window conflicted with TD-10's 2026-12-08 revision. Revision appended to TD-01 (2026-12-08): the window is now bounded by a visible failure — a lost job is recovered if the client retries `complete`, otherwise the sweep marks the video `error`/`PROCESSING_FAILED` after 30 min. Decision A unchanged.
 - **AMB-1** _(resolved_by phase-03-videos/TD-06)_ — Metadata set fixed as nine typed columns, no raw-probe JSON: duration, width, height (display orientation, rotation applied), video codec, audio codec (null without audio), container format, real byte size, frame rate, bitrate. Failure reason stays in TD-10's `error_reason`; probe output goes to the worker log. Recorded as a revision of TD-06.
 - **AMB-2** _(resolved_by phase-03-videos/TD-06)_ — Thumbnail frame at 10% of the probed duration; always inside the video, so no short-video special case; no black-frame detection. Recorded as a revision of TD-06.
 - **AMB-3** _(resolved_by phase-03-videos/TD-14)_ — Phase 04 is outside this challenge. A `ready` video is watchable by anyone with its link (no listing in this phase); publication/visibility will be a separate field in Phase 04, never new `status` values (revision of TD-10). `DELETE /videos/:id` ships here (owner only, TD-16 prefix cleanup); editing video information is Phase 04; the title is supplied at `POST /videos` (revision of TD-14).
