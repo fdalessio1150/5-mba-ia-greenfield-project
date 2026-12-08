@@ -37,89 +37,87 @@ How each external system is handled in tests. These strategies were confirmed wi
 
 ---
 
-## Object Storage — Local Filesystem
+## Object Storage — Real MinIO (Docker)
 
-**Strategy:** Local filesystem storage in development and tests. S3 in production.
+**Strategy:** the real `StorageService` against the Compose `minio` service (S3-compatible API). S3 in production. There is no local-filesystem driver and no storage mock in integration or e2e tests.
 
-**Approach:**
-- The storage layer should use an abstraction (e.g., `StorageService` interface) that allows switching between local filesystem and S3
-- In tests, use the local filesystem adapter — no mocking needed
-- Use a temporary directory for test uploads: `os.tmpdir()` or a dedicated `test-uploads/` directory
-- Clean up test files in `afterAll`
+**Why not a local filesystem adapter:** `docs/desafio.txt` requires real object storage running in Compose, and it prevails over this skill (`phase-03-videos/TD-13`). The behaviour under test — multipart upload, presigned URLs signed for a given host, `Content-MD5` checks, prefix deletes — only exists in an S3-compatible server, so a filesystem adapter would test something else.
 
-**Setup pattern:**
-```typescript
-// In test module setup
-{
-  provide: 'STORAGE_CONFIG',
-  useValue: {
-    driver: 'local',
-    basePath: path.join(os.tmpdir(), 'streamtube-test-uploads'),
-  },
-}
-```
+**Helpers (`src/test/storage.ts`):**
+- `createTestStorageService(overrides?)` builds a `StorageService` from `storageConfig()` (env from `.env`: `STORAGE_ENDPOINT=http://minio:9000`, buckets `videos` and `thumbnails`, created by `minio-init`)
+- `uniqueTestPrefix()` returns `test-<uuid>/`; each test writes only under its own prefix, so suites never collide on keys
+- `cleanupTestPrefix(storage, prefix)` deletes that prefix in both buckets
+- `putPart(url, bytes)` does the client's `PUT` of one part to a presigned URL
+- Media fixtures (`src/test/media-fixtures.ts`) generate real MP4/JPEG bytes with the `ffmpeg` of the dev image
 
 **Integration test:**
 ```typescript
-import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
+import {
+  cleanupTestPrefix,
+  createTestStorageService,
+  uniqueTestPrefix,
+} from '../test/storage';
 
-describe('StorageService (integration)', () => {
-  const testDir = path.join(os.tmpdir(), 'streamtube-test-uploads');
+describe('StorageService (integration, Compose MinIO)', () => {
+  const storage = createTestStorageService();
+  let prefix: string;
 
-  afterAll(() => {
-    fs.rmSync(testDir, { recursive: true, force: true });
+  beforeEach(() => {
+    prefix = uniqueTestPrefix();
   });
 
-  it('should upload and retrieve a file', async () => {
-    const buffer = Buffer.from('test content');
-    const key = await storageService.upload(buffer, 'test.txt');
+  afterEach(async () => {
+    await cleanupTestPrefix(storage, prefix);
+  });
 
-    const retrieved = await storageService.get(key);
-    expect(retrieved.toString()).toBe('test content');
+  it('should store an object and report its size', async () => {
+    const key = `${prefix}original`;
+    await storage.putObject(storage.videosBucket, key, Buffer.from('abc'), 'video/mp4');
+
+    expect(await storage.headObject(storage.videosBucket, key)).toBe(3);
   });
 });
 ```
+
+**Key points:**
+- Use the Compose service name as host (`minio`), never `localhost` — the tests run inside the `nestjs-api` container
+- A presigned URL is signed for its host: sign with the endpoint the caller will use
+- To make a storage call fail in one test, `jest.spyOn` the method and restore it in the test; never replace the client
 
 ---
 
-## Message Queue — Real (Docker)
+## Message Queue — Real Redis + BullMQ (Docker)
 
-**Strategy:** Real message broker in Docker. The specific technology is TBD per the architecture diagram (likely BullMQ with Redis or RabbitMQ).
+**Strategy:** BullMQ (`@nestjs/bullmq`) against the Compose `redis` service. The queue is `videos`; its jobs are `process-video`, `cleanup-video` and `reconcile-videos` (`src/video-jobs/video-jobs.constants.ts`).
 
-**When the queue technology is chosen, configure:**
-- A queue broker service in `compose.yaml` (e.g., Redis for BullMQ, RabbitMQ for AMQP)
-- Test isolation: use dedicated test queues or clean queues between tests
-- For publisher tests: assert the job is enqueued with correct data
-- For consumer tests: submit a job and assert the processing outcome
+**Isolation from the running worker:** the Compose `nestjs-worker` consumes the same Redis. `src/test/setup-env.ts` (a Jest `setupFiles` entry in every config) sets `QUEUE_PREFIX=test`; the worker uses the default prefix `bull`, so it never takes a job a test enqueues. Inside a suite, call `queue.obliterate({ force: true })` in `beforeEach`, and in `afterAll` **before** closing the module (after close the connection is gone).
 
-**Setup pattern (BullMQ example):**
+**Producer test:**
 ```typescript
-// In test module
-BullModule.forRoot({
-  connection: {
-    host: process.env.REDIS_HOST ?? 'localhost',
-    port: Number(process.env.REDIS_PORT ?? 6379),
-  },
-}),
-BullModule.registerQueue({ name: 'video-processing' }),
-```
+const module = await Test.createTestingModule({
+  imports: [
+    ConfigModule.forRoot({ isGlobal: true, load: [queueConfig, videoConfig] }),
+    QueueModule,
+    VideoJobsModule,
+  ],
+}).compile();
+const producer = module.get(VideoJobsProducer);
+const queue = module.get<Queue>(getQueueToken(VIDEOS_QUEUE));
 
-```typescript
-describe('VideoService (integration - queue)', () => {
-  it('should enqueue a processing job on upload', async () => {
-    await videoService.upload(videoData);
+it('should enqueue process-video with the video id as job id', async () => {
+  await producer.enqueueProcess(videoId);
 
-    const queue = module.get<Queue>(getQueueToken('video-processing'));
-    const jobs = await queue.getJobs(['waiting']);
-    expect(jobs).toHaveLength(1);
-    expect(jobs[0].data).toEqual(
-      expect.objectContaining({ videoId: expect.any(String) }),
-    );
-  });
+  const [job] = await queue.getJobs();
+  expect(job.id).toBe(videoId);
+  expect(job.data).toEqual({ videoId });
 });
 ```
+
+**Consumer tests:**
+- The processor (`src/worker/video-jobs.processor.ts`) routes each job to a service; unit-test the routing and the retry/`UnrecoverableError` decisions with the services mocked
+- The services it calls (`VideoProcessingService`, `VideoCleanupService`, `VideoReconciliationService`) get integration tests that call them directly with real DB, MinIO and ffmpeg — no queue in the way
+- One pipeline test (`src/worker/video-pipeline.integration-spec.ts`) boots `WorkerModule`, enqueues real jobs and waits for completion through `QueueEvents` — never `sleep`
+- To check behaviour after a job failed for good, run a throwaway `Worker` with the same `prefix` that rejects with `UnrecoverableError`
 
 ---
 
