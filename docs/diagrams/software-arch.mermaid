@@ -7,10 +7,10 @@ C4Container
     Container_Boundary(c1, "StreamTube") {
         Container(frontend, "Frontend", "Next.js", "Platform interface")
         Container(api, "API", "Nest.js", "Business rules and authentication")
-        Container(worker, "Video Worker", "FFmpeg", "Processes videos in background")
+        Container(worker, "Video Worker", "Nest.js + FFmpeg (nestjs-worker)", "Same image as the API; processes videos and runs the maintenance sweep")
         ContainerDb(db, "Database", "PostgreSQL", "Users, channels, videos, comments, likes")
         ContainerDb(storage, "Object Storage", "S3 or MinIO", "Video files and thumbnails")
-        ContainerQueue(queue, "Message Queue", "TBD", "Enqueues video processing jobs")
+        ContainerQueue(queue, "Message Queue", "Redis (BullMQ)", "Video processing, cleanup and maintenance jobs")
     }
 
     System_Ext(email, "Email Service", "Account confirmation and password recovery")
@@ -21,12 +21,12 @@ C4Container
     Rel(frontend, storage, "Streams", "HTTPS")
 
     Rel(api, db, "Reads/Writes")
-    Rel(api, storage, "Uploads")
+    Rel(api, storage, "Multipart upload, signed URLs")
     Rel(api, queue, "Publishes job")
     Rel(api, email, "Sends email", "SMTP")
 
-    Rel(queue, worker, "Delivers job")
-    Rel(worker, storage, "Reads/Saves")
+    Rel(worker, queue, "Consumes jobs", "BullMQ")
+    Rel(worker, storage, "Reads/Writes")
     Rel(worker, db, "Updates")
 
     UpdateElementStyle(anonUser, $bgColor="#37474F", $fontColor="#ECEFF1", $borderColor="#78909C")
@@ -47,7 +47,7 @@ C4Container
     UpdateRelStyle(api, storage, $textColor="#B0BEC5", $lineColor="#B0BEC5", $offsetY="10")
     UpdateRelStyle(api, queue, $textColor="#B0BEC5", $lineColor="#B0BEC5", $offsetX="40")
     UpdateRelStyle(api, email, $textColor="#B0BEC5", $lineColor="#B0BEC5")
-    UpdateRelStyle(queue, worker, $textColor="#B0BEC5", $lineColor="#B0BEC5", $offsetX="40")
+    UpdateRelStyle(worker, queue, $textColor="#B0BEC5", $lineColor="#B0BEC5", $offsetX="40")
     UpdateRelStyle(worker, storage, $textColor="#B0BEC5", $lineColor="#B0BEC5", $offsetX="40", $offsetY="10")
     UpdateRelStyle(worker, db, $textColor="#B0BEC5", $lineColor="#B0BEC5", $offsetX="40")
 

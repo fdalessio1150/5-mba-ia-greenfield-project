@@ -2,7 +2,7 @@
 
 # Future Types
 
-Proactive guidance for NestJS artifact types not yet present in the project but likely to be added based on the project plan (authentication, video processing, email, queues).
+Proactive guidance for NestJS artifact types not yet present in the project but likely to be added based on the project plan (authentication, video processing, email, queues). Queue processors have since been added (Phase 03); their section below records the pattern in use.
 
 ---
 
@@ -48,28 +48,46 @@ describe('UserRegisteredHandler', () => {
 
 ---
 
-## Queue Consumers / Processors
+## Queue Consumers / Processors — present since Phase 03
 
-When the project adds queue processing (e.g., BullMQ for video transcoding):
+No longer a future type. The project has one BullMQ processor, `VideoJobsProcessor` (`src/worker/video-jobs.processor.ts`, `@Processor` on the `videos` queue, extending `WorkerHost`), loaded only by the worker entry point (`WorkerModule`). It dispatches on `job.name` (`process-video`, `cleanup-video`, `reconcile-videos`) and delegates the work to services. Jobs are added by `VideoJobsProducer` (`src/video-jobs/`). Redis/BullMQ test setup (the `test` queue prefix, cleanup order, `QueueEvents`) is in `references/external-systems.md` → Message Queue.
 
 **What to test:**
-- Processor correctly handles job data
-- Error handling — failed jobs are retried or moved to dead letter queue
-- Side effects (DB updates, storage writes) occur as expected
+- Dispatch — each job name reaches its service; an unknown name fails without retrying
+- Failure classification — a deterministic failure marks the video failed at once and throws `UnrecoverableError` (no retry); a transient one is rethrown so BullMQ retries, and is marked failed only on the last attempt (`attemptsMade + 1 >= attempts`)
+- The `@OnWorkerEvent('failed')` listener logs and never throws
+- Producer contract — `jobId`, attempts and backoff, a duplicate `jobId` ignored, requeue of a terminal job
+- The whole pipeline — a job taken from the queue leaves the database and storage in their final state
 
 **Layer assignment:**
-- **Processor with business logic**: Unit (mock deps) + Integration (real DB/storage)
-- **Processor with only external system calls**: Integration (real systems)
+- **Processor (routing and classification)**: Unit — mock the services at the boundary and call `process(job)` with a hand-built `Job` (`src/worker/video-jobs.processor.spec.ts`)
+- **Services the processor calls**: their own tests (Unit for branching, Integration with real DB, MinIO and ffmpeg) — see `artifacts/services.md`
+- **Producer**: Integration against the Compose `redis` (`src/video-jobs/video-jobs.producer.integration-spec.ts`)
+- **Pipeline**: Integration that boots `WorkerModule` in-process (`app.init()` starts consuming) and waits for the job outcome with `QueueEvents`, never with sleeps (`src/worker/video-pipeline.integration-spec.ts`)
+- **Module**: compilation test (`src/worker/worker.module.spec.ts`)
+- **Periodic jobs**: the project uses a BullMQ job scheduler (`reconcile-videos`), not `@nestjs/schedule`. Test the registration against Redis (two boots leave one scheduler, `src/video-maintenance/video-maintenance.module.integration-spec.ts`) and the sweep as a regular service
 
-**Setup pattern:**
+**Setup pattern (unit):**
 ```typescript
-// Test the process method directly
-describe('VideoProcessorConsumer', () => {
-  it('should update video status after processing', async () => {
-    const job = { data: { videoId: 'v1', filePath: '/tmp/video.mp4' } } as Job;
-    await processor.process(job);
-    // Assert video status updated in DB
-  });
+// Call process() directly with a minimal Job; queue delivery is BullMQ's job
+function buildJob(attemptsMade = 0, attempts = 3): Job<VideoJobData> {
+  return {
+    name: VIDEO_JOBS.PROCESS,
+    data: { videoId: 'video-1' },
+    attemptsMade,
+    opts: { attempts },
+  } as unknown as Job<VideoJobData>;
+}
+
+it('should mark a deterministic failure at once and stop retrying', async () => {
+  processing.process.mockRejectedValue(
+    VideoProcessingFailure.deterministic('CORRUPT_FILE', 'bad input'),
+  );
+
+  await expect(processor.process(buildJob())).rejects.toBeInstanceOf(
+    UnrecoverableError,
+  );
+  expect(processing.markFailed).toHaveBeenCalledWith('video-1', 'CORRUPT_FILE');
 });
 ```
 
